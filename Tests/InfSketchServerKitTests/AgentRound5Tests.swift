@@ -347,3 +347,18 @@ extension MCPAdapterTests {
 }
 
 #endif  // MCP_SSE_CLIENT
+
+/// The Bonjour announcement's TXT record and, on Linux, the keep-awake inhibitor's arguments.
+@Suite struct ServiceAnnouncerTests {
+    @Test func theTXTRecordIsOneLengthPrefixedEntry() {
+        let txt = ServiceAnnouncer.txtRecord(serverId: "ABC")
+        #expect(txt == Data([12]) + Data("serverId=ABC".utf8))
+    }
+
+    #if os(Linux)
+    @Test func theInhibitorHoldsIdleForAsLongAsTheServerRuns() {
+        let args = SystemHostAwake.inhibitArguments(pid: 42)
+        #expect(args.contains("--what=idle") && args.contains("--pid=42"))
+    }
+    #endif
+}
