@@ -863,6 +863,8 @@ public actor SessionManager {
     /// When each stored document was first stored here, by id (`DocumentStore.creationDates`).
     /// Beside the listing, not in it: `DocListEntry` is a wire type, and this is the agent's.
     public func creationDates() -> [String: Date] { store.creationDates() }
+    /// The last seq each document reached (B6, S19) — `list_docs`' `revision`.
+    public func revisions() -> [String: Int] { store.revisions() }
 
     public func listDocuments() async throws -> [DocListEntry] {
         let live = await liveInfo()

@@ -63,6 +63,12 @@ public protocol DocumentStore: Sendable {
     /// When each document was first stored here, by stored id — only for the documents this
     /// store saw being created (see `DocumentBirths`).
     func creationDates() -> [String: Date]
+    /// The last `seq` the document reached here, nil when none is recorded (see `DocumentRevisions`).
+    func revision(of docId: String) -> Int?
+    /// Records a document's new `seq` (a lower one than recorded changes nothing).
+    func recordRevision(_ revision: Int, for docId: String)
+    /// Every recorded revision, by stored id.
+    func revisions() -> [String: Int]
 }
 
 extension DocumentStore {
@@ -85,6 +91,10 @@ extension DocumentStore {
     }
     public func removeName(for docId: String) {}
     public func creationDates() -> [String: Date] { [:] }
+    /// Stores that keep no revisions: every session counts from 0, as before (B6).
+    public func revision(of docId: String) -> Int? { nil }
+    public func recordRevision(_ revision: Int, for docId: String) {}
+    public func revisions() -> [String: Int] { [:] }
 }
 
 public struct DirectoryDocumentStore: DocumentStore {
@@ -99,6 +109,8 @@ public struct DirectoryDocumentStore: DocumentStore {
     private let labels: DocumentLabels
     /// documentId → when it was first stored here (`.created.json`).
     private let births: DocumentBirths
+    /// documentId → the last seq it reached (`.revisions.json`; B6, S19).
+    private let revisionRecord: DocumentRevisions
     /// How many times this store enumerated its directory (`list()`, `storedDocId(matching:)`) —
     /// what `ListingCostTests` counts, so a per-document lookup that lists the folder again (an
     /// O(N²) listing on the session actor) fails a test instead of a large library.
@@ -110,6 +122,7 @@ public struct DirectoryDocumentStore: DocumentStore {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         labels = DocumentLabels(directory: directory)
         births = DocumentBirths(directory: directory)
+        revisionRecord = DocumentRevisions(directory: directory)
         // First, before anything reads the folder: a pre-identity (name-keyed) folder becomes
         // id-keyed, once. An empty folder just gets the marker.
         IdentityMigration.run(in: directory, labels: labels)
@@ -193,6 +206,9 @@ public struct DirectoryDocumentStore: DocumentStore {
     }
 
     public func creationDates() -> [String: Date] { births.all() }
+    public func revision(of docId: String) -> Int? { revisionRecord.revision(of: docId) }
+    public func recordRevision(_ revision: Int, for docId: String) { revisionRecord.record(revision, for: docId) }
+    public func revisions() -> [String: Int] { revisionRecord.all() }
 
     public func exists(docId: String) throws -> Bool {
         FileManager.default.fileExists(atPath: try resolvedFileURL(for: docId).path)

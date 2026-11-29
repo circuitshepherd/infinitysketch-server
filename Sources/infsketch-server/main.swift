@@ -341,6 +341,14 @@ if let failure = serverFailure ?? waitFailure.flatMap({ StartupFailure.isAddress
     die(StartupFailure.describe("\(failure)", port: port))
 }
 
+// Announced on the local network (macOS), so an app whose stored address went stale can find
+// this server again and ask its user (`ServiceAnnouncer`).
+let serviceAnnouncer = ServiceAnnouncer()
+if listening, let boundPort = await server.listeningPort {
+    serviceAnnouncer.announce(port: boundPort, serverId: server.manager.serverId,
+                              name: "InfinitySketch on \(ProcessInfo.processInfo.hostName.split(separator: ".").first.map(String.init) ?? "this Mac")")
+}
+
 let localURL = "http://localhost:\(port)/"
 if openBrowser, listening {
     openMessage = BrowserLauncher.message(for: BrowserLauncher.open(localURL), url: localURL)

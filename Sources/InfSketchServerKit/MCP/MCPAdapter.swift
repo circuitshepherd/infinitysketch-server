@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import Crypto
 import InfSketchWire
 
 // MARK: - MCPAdapter (Task 6, mcp_endpoint branch)
@@ -161,6 +162,21 @@ public actor MCPAdapter {
         sessions.removeAll()
     }
 
+    /// The version `initialize` names: the release number and, as SemVer build metadata, a
+    /// fingerprint of the tool surface — `1.5.0+tools.3fa9c1e2` (the drawing agents' note B9: a
+    /// build that had four more tools still said 1.5.0, so a client could not tell which tools it
+    /// had, nor a note which build fixed an entry). The fingerprint is the first 8 hex digits of
+    /// the SHA-256 of the tool definitions as listed (names, descriptions, schemas): it changes
+    /// with every change a client can see, and with nothing else.
+    public static let advertisedVersion: String = "\(ServerInfo.version)+tools.\(toolSurfaceFingerprint)"
+
+    static var toolSurfaceFingerprint: String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(toolDefinitions)) ?? Data()
+        return SHA256.hash(data: data).prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
     // MARK: - Per-session MCP.Server factory
 
     /// Builds a fresh `MCP.Server` with every resource handler registered.
@@ -170,7 +186,7 @@ public actor MCPAdapter {
     public func makeServer() async -> MCP.Server {
         let server = MCP.Server(
             name: "infsketch",
-            version: ServerInfo.version,
+            version: Self.advertisedVersion,
             capabilities: .init(
                 resources: .init(subscribe: true, listChanged: nil),
                 tools: .init(listChanged: nil))
@@ -848,7 +864,12 @@ public actor MCPAdapter {
 
                 REPLY: a line "added … at seq N" and a line `id: <the new text's id>`; when a \
                 device laid the text out (any call with a style, tags, an anchor, wrap, a layer \
-                or `placeBy`), also `canvasBounds: [left, top, width, height]`, the box as drawn. \
+                or `placeBy`), also `canvasBounds: [left, top, width, height]`, the box as drawn, \
+                and `canvasBaseline`, the point at the left end of its first line's baseline. \
+                `dryRun: true` MEASURES without adding: the same reply (box and baseline, \
+                `dryRun: true`, no seq), nothing written, no undo step — to size a label before \
+                you place anything (also inside a batch, where the box is known to the next op \
+                through `fromOp`). \
                 A plain call is written by the server alone, which cannot measure text: pass \
                 `placeBy` (e.g. {row: "top", column: "left"}, which is where it goes anyway) \
                 when you need the box. \(writeToolCaveats)
@@ -884,6 +905,7 @@ public actor MCPAdapter {
                         "layer": .object(["type": "string", "enum": .array(["front", "back"].map(Value.string)),
                                           "description": "front (above the strokes; the default) or back (behind strokes and grids). Needs a connected device."]),
                         "inlineMath": inlineMathProperty,
+                        "dryRun": MCPAdapter.dryRunProperty(of: "text"),
                         "placeBy": placeByProperty(default: "the top-left corner"),
                     ].merging(textStyleProperties) { current, _ in current }
                      .merging(textAnchorProperties) { current, _ in current }
@@ -1136,6 +1158,7 @@ public actor MCPAdapter {
                         "type": "number",
                         "description": "Degrees about the anchor; positive = clockwise on screen.",
                     ]),
+                    "positionsOnly": .object(["type": "boolean", "description": "true: each element is MOVED so that the centre of its box goes where scale / rotate / canvasTranslate take it, and keeps its own size, shape and turn — labels, dots and rings that follow a chart made narrower. To scale some elements (the curves) and only move the others, make two calls with the SAME canvasAnchor (in one batch): the default anchor is the middle of the elements a call names."]),
                     "canvasAnchor": .object([
                         "type": "array", "items": .object(["type": "number"]),
                         "description": "[x, y]. Defaults to the centre of the whole set's bounding box.",
@@ -1399,7 +1422,7 @@ public actor MCPAdapter {
             name: "list_docs",
             description: """
                 Every document on the server: `{id, name, sizeBytes, modifiedAt, createdAt, \
-                hasContent, open}`, newest-modified first. START HERE when you do not already have a docId — \
+                revision, hasContent, open}`, newest-modified first. START HERE when you do not already have a docId — \
                 every other tool takes one, and this is the tool that tells you what they are. \
                 `id` is the document; `name` is its label, which two documents may share. Every \
                 tool accepts the id, or the name when no other document has it.
@@ -1413,10 +1436,15 @@ public actor MCPAdapter {
                 made through this server; it is ABSENT for a document the server held before it \
                 kept that record, and for one whose bytes live on a device. `modifiedAt` moves \
                 when a device merely opens the document (thumbnail, viewport): to learn whether \
-                its content changed, use diff_docs.
+                its content changed, use diff_docs. `revision` is the document's write count — \
+                the `seq` of its last write, which only ever grows (across pauses and server \
+                restarts): if it is what you saw last time, NOTHING has been written since and \
+                there is nothing to compare; if it moved, something was written — an edit, or a \
+                device saving what it opened — and diff_docs says whether the content changed. \
+                ABSENT for a document not written since the server began keeping the count.
 
-                REPLY: an ARRAY of `{id, name, sizeBytes, modifiedAt, createdAt?, hasContent, \
-                open}`, newest first.
+                REPLY: an ARRAY of `{id, name, sizeBytes, modifiedAt, createdAt?, revision?, \
+                hasContent, open}`, newest first.
                 """,
             inputSchema: .object([
                 "type": "object",
@@ -1826,6 +1854,10 @@ public actor MCPAdapter {
                 "type": "object",
                 "properties": .object([
                     "docId": .object(["type": "string", "description": "The document (its id, or its name when no other document has that name) to list strokes from."]),
+                    "ids": MCPAdapter.listingFilterIdsProperty,
+                    "tags": MCPAdapter.listingFilterTagsProperty,
+                    "match": MCPAdapter.listingFilterMatchProperty,
+                    "fields": MCPAdapter.listingFilterFieldsProperty,
                 ]),
                 "required": .array(["docId"].map(Value.string)),
             ])
@@ -1839,10 +1871,14 @@ public actor MCPAdapter {
                 respond in time. Returns the device's listing verbatim as text; this call \
                 never writes to the document. unknownDoc if the document doesn't exist.
 
-                REPLY: an ARRAY of `{id, text, canvasBounds, pinned, opacity, tags, anchor, layer, \
-                color, fontSize, family, bold, italic, weight?, spans, alignment, wordWrap, wrapWidth, \
-                inlineMath}`. The box \
-                is `canvasBounds` ([x, y, w, h], canvas space), NOT `bounds`. `anchor` is the text's \
+                REPLY: an ARRAY of `{id, text, canvasBounds, canvasBaseline, pinned, opacity, tags, \
+                anchor, layer, color, fontSize, family, bold, italic, weight?, spans, alignment, \
+                wordWrap, wrapWidth, inlineMath}`. The box \
+                is `canvasBounds` ([x, y, w, h], canvas space), NOT `bounds`; `canvasBaseline` is \
+                the point at the left end of the first line's baseline (what placeBy's `baseline` row \
+                names). `tags` is always there, [] for none. NARROW it with `ids`, `tags` (+ `match`) \
+                and `fields` (e.g. ["id", "canvasBounds", "canvasBaseline"]) — the same on every \
+                list_* tool. `anchor` is the text's \
                 picked anchor — the point of its box that stays put as the text grows — as \
                 {row: top|middle|bottom, column: left|center|right}; ABSENT means automatic (the \
                 first line's baseline keeps its place). `layer` is `front` (in front of the strokes) \
@@ -1863,6 +1899,10 @@ public actor MCPAdapter {
                 "type": "object",
                 "properties": .object([
                     "docId": .object(["type": "string", "description": "The document (its id, or its name when no other document has that name) to list placed texts from."]),
+                    "ids": MCPAdapter.listingFilterIdsProperty,
+                    "tags": MCPAdapter.listingFilterTagsProperty,
+                    "match": MCPAdapter.listingFilterMatchProperty,
+                    "fields": MCPAdapter.listingFilterFieldsProperty,
                 ]),
                 "required": .array(["docId"].map(Value.string)),
             ])
@@ -1902,6 +1942,10 @@ public actor MCPAdapter {
                 "type": "object",
                 "properties": .object([
                     "docId": .object(["type": "string", "description": "The document (its id, or its name when no other document has that name) to list arrows from."]),
+                    "ids": MCPAdapter.listingFilterIdsProperty,
+                    "tags": MCPAdapter.listingFilterTagsProperty,
+                    "match": MCPAdapter.listingFilterMatchProperty,
+                    "fields": MCPAdapter.listingFilterFieldsProperty,
                 ]),
                 "required": .array(["docId"].map(Value.string)),
             ])
@@ -2106,10 +2150,13 @@ public actor MCPAdapter {
                     "docId": .object(["type": "string", "description": "The document (its id, or its name when no other document has that name) to modify."]),
                     "canvasPoints": .object([
                         "type": "array",
-                        "description": "[[x, y], …] — at least two points, start first, in canvas points; each is a sharp corner. Or give `nodes`.",
+                        "description": "[[x, y], …] — at least two points and at most \(MCPAdapter.arrowMaxPoints), start first, in canvas points; each is a sharp corner. Or give `nodes`. A denser line (a plotted curve) has to be thinned first — keep its turning points, or a few smooth `nodes` carry it.",
                         "items": .object(["type": "array", "items": .object(["type": "number"])]),
                     ]),
                     "nodes": MCPAdapter.arrowNodesProperty,
+                    "startInset": MCPAdapter.arrowInsetProperty(end: "start"),
+                    "endInset": MCPAdapter.arrowInsetProperty(end: "end"),
+                    "cornerRadius": MCPAdapter.arrowCornerRadiusProperty,
                     "startHead": .object(["type": "string", "enum": .array(["roundEnd", "flatEnd", "openChevron", "openChevronRoundTip", "openChevronRoundWings", "openChevronRound", "filledTriangle", "filledTriangleRoundTip", "filledTriangleRoundWings", "filledTriangleRound"].map(Value.string)),
                                           "description": "The shape at the start."]),
                     "endHead": .object(["type": "string", "enum": .array(["roundEnd", "flatEnd", "openChevron", "openChevronRoundTip", "openChevronRoundWings", "openChevronRound", "filledTriangle", "filledTriangleRoundTip", "filledTriangleRoundWings", "filledTriangleRound"].map(Value.string)),
@@ -2162,7 +2209,9 @@ public actor MCPAdapter {
         Tool(
             name: "add_shape",
             description: """
-                Places a closed shape as ONE object: a `rectangle` or `ellipse` (`canvasRect`), a \
+                Places a closed shape as ONE object: a `rectangle` (`canvasRect`, and \
+                `cornerRadius` for rounded corners, stored on the shape) or an `ellipse` \
+                (`canvasRect`), a \
                 `circle` (`canvasX`, `canvasY`, `radius`), a `polygon` (`canvasPoints`) or a solid \
                 `dot` (`canvasX`, `canvasY`, `diameter`). It is an ARROW object with a closed path — \
                 list_arrows shows it (`closed: true`), restyle_arrows, reshape_arrow, \
@@ -2193,6 +2242,7 @@ public actor MCPAdapter {
                                       "description": "What to place. Each shape takes its own geometry arguments and refuses the others by name."]),
                     "canvasRect": .object(["type": "array", "items": .object(["type": "number"]), "minItems": 4, "maxItems": 4,
                                            "description": "rectangle / ellipse: [x, y, width, height] of the line's center, in canvas points; width and height above 0. An ellipse is the one inscribed in it."]),
+                    "cornerRadius": .object(["type": "number", "description": "rectangle: round each corner by this radius, in canvas points (a radius past half the shorter side draws as that); 0 or omitted, sharp corners. Stored on the shape: its four points stay the corners, the user can change the radius in Properties, and list_arrows reports it."]),
                     "canvasX": .object(["type": "number", "description": "circle / dot: the center's x, in canvas points."]),
                     "canvasY": .object(["type": "number", "description": "circle / dot: the center's y, in canvas points."]),
                     "radius": .object(["type": "number", "description": "circle: the radius of the line's center, in canvas points, above 0. The ink reaches half a drawnWidth past it."]),
@@ -2255,10 +2305,13 @@ public actor MCPAdapter {
                     "arrowId": .object(["type": "string", "description": "The arrow (list_arrows' `id`)."]),
                     "canvasPoints": .object([
                         "type": "array",
-                        "description": "[[x, y], …] — at least two points, start first, in canvas points; each a sharp corner. Or give `nodes`.",
+                        "description": "[[x, y], …] — at least two points and at most \(MCPAdapter.arrowMaxPoints), start first, in canvas points; each a sharp corner. Or give `nodes`.",
                         "items": .object(["type": "array", "items": .object(["type": "number"])]),
                     ]),
                     "nodes": MCPAdapter.arrowNodesProperty,
+                    "startInset": MCPAdapter.arrowInsetProperty(end: "start"),
+                    "endInset": MCPAdapter.arrowInsetProperty(end: "end"),
+                    "cornerRadius": MCPAdapter.arrowCornerRadiusProperty,
                     "closed": closedPathProperty,
                     "filled": filledPathProperty,
                 ]),
@@ -2366,6 +2419,10 @@ public actor MCPAdapter {
                 "type": "object",
                 "properties": .object([
                     "docId": .object(["type": "string", "description": "The document (its id, or its name when no other document has that name) to read."]),
+                    "ids": MCPAdapter.listingFilterIdsProperty,
+                    "tags": MCPAdapter.listingFilterTagsProperty,
+                    "match": MCPAdapter.listingFilterMatchProperty,
+                    "fields": MCPAdapter.listingFilterFieldsProperty,
                 ]),
                 "required": .array(["docId"].map(Value.string)),
             ])
@@ -2395,6 +2452,8 @@ public actor MCPAdapter {
                 REPLY: one JSON object `{id, typeset, message?, canvasBounds, canvasBaseline, seq}` \
                 — `canvasBounds` is [left, top, width, height] of the typeset box as drawn and \
                 `canvasBaseline` the point at the left end of its baseline, in canvas space. \
+                `dryRun: true` MEASURES without adding: `{typeset, message?, canvasBounds, \
+                canvasBaseline, dryRun: true}`, nothing written, no undo step. \
                 \(writeToolCaveats)
                 """,
             inputSchema: .object([
@@ -2407,6 +2466,7 @@ public actor MCPAdapter {
                     "placeBy": placeByProperty(default: "the left end of the baseline"),
                     "anchor": formulaAnchorProperty,
                     "styleBase": styleBaseProperty,
+                    "dryRun": MCPAdapter.dryRunProperty(of: "formula"),
                     "fontSize": .object(["type": "number", "description": "Point size the formula is typeset at, 1–2000. Default: the user's text size, else 20."]),
                     "color": .object(["type": "string", "description": "#RRGGBB or #RRGGBBAA, light-canonical (see colorAppearance). Default: the user's text color, else Automatic."]),
                     "colorAppearance": .object(["type": "string", "enum": .array(["light", "dark"].map(Value.string)),
@@ -2494,6 +2554,10 @@ public actor MCPAdapter {
                 "type": "object",
                 "properties": .object([
                     "docId": .object(["type": "string", "description": "The document (its id, or its name when no other document has that name) to list placed images from."]),
+                    "ids": MCPAdapter.listingFilterIdsProperty,
+                    "tags": MCPAdapter.listingFilterTagsProperty,
+                    "match": MCPAdapter.listingFilterMatchProperty,
+                    "fields": MCPAdapter.listingFilterFieldsProperty,
                 ]),
                 "required": .array(["docId"].map(Value.string)),
             ])
@@ -2700,8 +2764,9 @@ public actor MCPAdapter {
                 device); two connected devices can be viewing in different modes, so render both \
                 to check your work in each. Returns a PNG plus \
                 metadata: the covered rect, the scale actually used, the appearance actually \
-                rendered, the canvas contentSize, and — per grid — its id, thickness, \
-                and each drawn/snap line family's id, lineAngleDeg and label. These grid \
+                rendered, the canvas contentSize, and — per grid, only when the background \
+                draws grids (`paper+grid`, the default; list_grids reads them otherwise) — its \
+                id, thickness, and each drawn/snap line family's id, lineAngleDeg and label. These grid \
                 and family ids are what snap_points' gridIds and transform_strokes' \
                 snapTo refer to. Ephemeral `strokes`' `color` hexes are light-canonical like \
                 everywhere else on this surface — pass colorAppearance: "dark" if you picked \
@@ -2811,6 +2876,8 @@ public actor MCPAdapter {
                         // comment on strokeItemSchema above.
                         "items": strokeItemSchema,
                     ]),
+                    "fitTags": .object(["type": "array", "items": .object(["type": "string"]),
+                                        "description": "Fit the picture to the elements carrying ANY of these tags (plus padding) instead of to everything — so a stray pen dot far from the sheet does not set its size. Everything inside the area is still drawn. Ignored when canvasRect is given."]),
                     "canvasRect": .object([
                         "type": "array",
                         "description": """
@@ -2950,6 +3017,8 @@ public actor MCPAdapter {
                         "type": "string", "enum": .array(["png", "pdf"].map(Value.string)),
                         "description": "\"png\" (default): a picture. \"pdf\": one page with texts, arrows, shapes and formulas as vectors and the strokes as a picture.",
                     ]),
+                    "fitTags": .object(["type": "array", "items": .object(["type": "string"]),
+                                        "description": "Fit the picture to the elements carrying ANY of these tags (plus padding) instead of to everything — so a stray pen dot far from the sheet does not set its size. Everything inside the area is still drawn. Ignored when canvasRect is given."]),
                     "canvasRect": .object([
                         "type": "array", "items": .object(["type": "number"]), "minItems": 4, "maxItems": 4,
                         "description": "[x, y, width, height] in canvas points: exactly this part. Omitted: everything in the document, with `padding` round it.",
@@ -3858,7 +3927,12 @@ public actor MCPAdapter {
                 source, an image's pixels), "style" (everything else). `retagged` lists elements \
                 whose tags differ, `reordered` is true when the stacking of what both have \
                 differs, and `docFields` names the document's own fields that differ (grids, \
-                paper, export settings).
+                paper, export settings). With `details: true` also `details: {changed, removed, \
+                added}`: for each changed id `{field: {before, after}}` of the fields that differ \
+                (canvasBounds, text, spans, fontSize, color, latex, an arrow's nodes and style \
+                keys, tags …), and for each removed or added id what that element is (kind, \
+                canvasBounds, text or latex, tags and style) — a removed id no longer resolves in \
+                the document, so this is the only place to read it.
                 """,
             inputSchema: .object([
                 "type": "object",
@@ -3866,6 +3940,7 @@ public actor MCPAdapter {
                     "docId": .object(["type": "string", "description": "The document as it is now (its id, or its name when no other document has that name)."]),
                     "baseDocId": .object(["type": "string", "description": "The base: another document on this server (id, or unambiguous name)."]),
                     "basePath": .object(["type": "string", "description": "The base: an absolute path to a .infsketch file on the machine the server runs on."]),
+                    "details": .object(["type": "boolean", "description": "true: also the values — before and after for each changed field, and what each removed or added element is."]),
                 ]),
                 "required": .array(["docId"].map(Value.string)),
             ])
@@ -4031,9 +4106,16 @@ public actor MCPAdapter {
                 drawing it again — instead of hundreds of single calls.
 
                 ATOMIC: if any op fails, NOTHING is written and the error names the op. An op \
-                sees what the ops before it did, so you can add a text and list_texts after it, or \
-                tag what an earlier op created (by an id you gave it a tag for; replies arrive \
-                only at the end). Each op's `arguments` are the tool's own; leave `docId` out (it \
+                sees what the ops before it did, so you can add a text and list_texts after it. \
+                An op can USE what an earlier op made or found: an argument value \
+                `{"fromOp": 0, "field": "createdArrowIds"}` is replaced, before the op runs, by \
+                that field of op 0's result (the fields its entry in `results` will have: `id`, \
+                `createdArrowIds`, `createdTextIds`, `arrowIds` of a find_elements, `canvasBounds` …); \
+                `"index": 2` picks one entry of a list. Inside a list such a value is spliced in, so \
+                `arrowIds: [{"fromOp": 0, "field": "createdArrowIds"}, {"fromOp": 3, "field": "id"}]` \
+                is one flat list. So copy_elements and then restyle_arrows of its copies is ONE \
+                batch. A field the earlier result does not have fails the batch, naming it. \
+                Each op's `arguments` are the tool's own; leave `docId` out (it \
                 is this batch's document; `target` for copy_elements, whose `source` may be any \
                 document). Tools a batch takes: \(batchableTools.sorted().joined(separator: ", ")). \
                 Not the live-selection tools, not render_sketch, and nothing that creates, \
@@ -4401,13 +4483,14 @@ public actor MCPAdapter {
             // Nothing connected. Say what the caller cannot know: that this call already waited,
             // and how long the last device has been gone — "it left 20 s ago" and "it left two
             // hours ago" are different situations with the same word.
-            let waited = await broker.configuredDeviceWait
+            let waited = await broker.currentDeviceWait
             var clause = "no device is connected to this server"
             if let gone = await broker.lastDeviceLeftAgo {
-                clause += ": the last one disconnected \(DeviceCommandBroker.worded(gone)) ago"
+                let kind = await broker.lastDeviceLeftKind
+                clause += ": the last one" + (kind.map { ", \(Self.deviceKindWithArticle($0))," } ?? "")
+                    + " disconnected \(DeviceCommandBroker.worded(gone)) ago"
                     + (waited > .zero ? ", and none came back in the \(DeviceCommandBroker.worded(waited)) this call waited" : "")
-                    + ". A phone or tablet disconnects when its screen locks; unlock it with the app "
-                    + "in front (mirror enabled) and call again"
+                    + Self.reconnectAdvice(forKind: kind)
             } else {
                 clause += (waited > .zero ? " (this call waited \(DeviceCommandBroker.worded(waited)) for one)" : "")
                     + ". Open the app with the mirror enabled"
@@ -4514,7 +4597,7 @@ public actor MCPAdapter {
         case "remove_arrow": return await callRemoveArrow(arguments)
         case "add_formula": return await callAddFormula(arguments)
         case "edit_formula": return await callEditFormula(arguments)
-        case "list_formulas": return await callListFormulas(arguments)
+        case "list_formulas": return Self.filteredListing(await callListFormulas(arguments), arguments)
         case "remove_formula": return await callRemoveFormula(arguments)
         case "delete_doc": return await callDeleteDoc(arguments)
         case "remove_image": return await callRemoveImage(arguments)
@@ -4524,9 +4607,9 @@ public actor MCPAdapter {
         case "create_doc": return await callCreateDoc(arguments)
         case "draw_strokes": return await callDrawStrokes(arguments)
         case "delete_strokes": return await callDeleteStrokes(arguments)
-        case "list_strokes": return await callListStrokes(arguments)
-        case "list_texts": return await callListTexts(arguments)
-        case "list_arrows": return await callListArrows(arguments, op: "listArrows")
+        case "list_strokes": return Self.filteredListing(await callListStrokes(arguments), arguments)
+        case "list_texts": return Self.filteredListing(await callListTexts(arguments), arguments)
+        case "list_arrows": return Self.filteredListing(await callListArrows(arguments, op: "listArrows"), arguments)
         case "list_arrow_presets": return await callListArrows(arguments, op: "listArrowPresets")
         case "save_arrow_preset": return await callArrowPresetOp(arguments, op: "saveArrowPreset")
         case "rename_arrow_preset": return await callArrowPresetOp(arguments, op: "renameArrowPreset")
@@ -4539,7 +4622,7 @@ public actor MCPAdapter {
         case "add_shape": return await callArrowWrite(arguments, op: "addShape")
         case "restyle_arrows": return await callArrowWrite(arguments, op: "restyleArrows")
         case "reshape_arrow": return await callArrowWrite(arguments, op: "reshapeArrow")
-        case "list_images": return await callListImages(arguments)
+        case "list_images": return Self.filteredListing(await callListImages(arguments), arguments)
         case "list_grids": return await callListGrids(arguments)
         case "add_grid": return await callAddGrid(arguments)
         case "update_grid": return await callUpdateGrid(arguments)
@@ -4586,7 +4669,8 @@ public actor MCPAdapter {
     /// Any of color/fontSize/bold/italic/family/spans → relay an `addText`
     /// device op instead (`callAddTextStyled`).
     private func callAddText(_ arguments: [String: Value]?) async -> CallTool.Result {
-        if Self.hasStyleArgs(arguments) {
+        // A dry run is a measurement, and only a device can measure text (S16).
+        if Self.hasStyleArgs(arguments) || arguments?["dryRun"]?.boolValue == true {
             return await callAddTextStyled(arguments)
         }
         return await callAddTextServerSide(arguments)
@@ -4642,6 +4726,7 @@ public actor MCPAdapter {
         do {
             let docId = try Self.stringArg(arguments, "docId")
             let inlineMath = try Self.optionalBoolArg(arguments, "inlineMath")
+            let dryRun = try Self.optionalBoolArg(arguments, "dryRun") ?? false
 
             guard let docBytes = await documentBytes(docId: docId) else {
                 return Self.errorResult("unknownDoc")
@@ -4653,9 +4738,12 @@ public actor MCPAdapter {
                     envelope[key] = value
                 }
             }
-            // Beside `placeBy` the device is told a said `inlineMath` too, so that it places the
-            // box the text will be SHOWN with (see `callEditTextStyled`).
-            if envelope["placeBy"] != nil, let inlineMath { envelope["inlineMath"] = .bool(inlineMath) }
+            // The device is told a said `inlineMath` too, so that it lays out (and places, with
+            // `placeBy`) the box the text will be SHOWN with, and the reply carries that box (B7: it
+            // was sent only beside `placeBy`, and every other call's box was dropped below as one
+            // measured without formulas). An app that does not know the key ignores it; the server
+            // then writes it, the bytes differ, and the box is left out as before.
+            if let inlineMath { envelope["inlineMath"] = .bool(inlineMath) }
 
             let spec: Data
             do {
@@ -4679,7 +4767,9 @@ public actor MCPAdapter {
             // A said `inlineMath` is written by the server on the device's bytes (B2); an omitted
             // one is the device's: it gives a new text the document's default itself.
             var fullDoc = out.bytes
-            if let inlineMath {
+            // In a batch session the device wrote it already (a device that keeps sessions knows
+            // `inlineMath`), and these bytes are a token the server cannot read.
+            if let inlineMath, !Self.isBatchSessionToken(out.bytes) {
                 guard let newId else { return Self.errorResult("deviceFailed: the reply names no text id") }
                 do {
                     fullDoc = try DocJSON.setInlineMath(in: out.bytes, textId: newId, to: inlineMath)
@@ -4691,6 +4781,21 @@ public actor MCPAdapter {
             // The box the device measured — unless the server then switched formulas on or off,
             // which gives the text another box than the one that was measured.
             let bounds = fullDoc == out.bytes ? meta?["canvasBounds"] : nil
+            let baseline = fullDoc == out.bytes ? meta?["canvasBaseline"] : nil
+            if dryRun {
+                // S16: what the text WOULD be, and nothing written. JSON, so that a batch embeds it
+                // as an object a later op can take fields of (`fromOp`).
+                var reply: [String: Any] = ["dryRun": true]
+                func numbers(_ text: String?) -> [Double]? {
+                    text.map { $0.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) } }
+                }
+                if let b = numbers(bounds) { reply["canvasBounds"] = b }
+                if let b = numbers(baseline) { reply["canvasBaseline"] = b }
+                if bounds == nil {
+                    reply["message"] = "the device could not measure the text as it would be shown (an app too old for `inlineMath` on the device side)"
+                }
+                return Self.textResult(Self.jsonText(reply))
+            }
             return await submitAndRespond(
                 docId: docId, createIfMissing: false, fullDoc: fullDoc, expectedBytes: docBytes
             ) { seq in
@@ -4700,6 +4805,7 @@ public actor MCPAdapter {
                 }
                 // The box the device laid out (`TextAuthoring.replyMeta`), as add_image reports its own.
                 if let bounds { summary += "\ncanvasBounds: [\(bounds)]" }
+                if let baseline { summary += "\ncanvasBaseline: [\(baseline)]" }
                 return summary
             }
         } catch let error as ArgumentError {
@@ -4959,10 +5065,9 @@ public actor MCPAdapter {
             if moves, envelope["placeBy"] == nil, DocJSON.textIsTransformed(in: docBytes, textId: textId) {
                 capability += "+placeBy"
             }
-            // Beside `placeBy` the device is told a said `inlineMath` too, so that it places the
-            // box the text will be SHOWN with (an app with `placeBy` reads the key; no other is
-            // ever sent it).
-            if envelope["placeBy"] != nil, let inlineMath { envelope["inlineMath"] = .bool(inlineMath) }
+            // The device is told a said `inlineMath` too, so that it lays out the box the text will
+            // be SHOWN with and the reply can carry it (B7; see `callAddTextStyled`).
+            if let inlineMath { envelope["inlineMath"] = .bool(inlineMath) }
 
             let spec: Data
             do {
@@ -4993,12 +5098,14 @@ public actor MCPAdapter {
 
             // The box the device measured — unless the server then switched formulas on or off,
             // which gives the text another box than the one that was measured.
-            let bounds = fullDoc == out.bytes
-                ? out.meta.flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }?["canvasBounds"] : nil
+            let measured = fullDoc == out.bytes
+                ? out.meta.flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } : nil
+            let bounds = measured?["canvasBounds"], baseline = measured?["canvasBaseline"]
             return await submitAndRespond(
                 docId: docId, createIfMissing: false, fullDoc: fullDoc, expectedBytes: docBytes
             ) { seq in
                 "edited \(textId) at seq \(seq)" + (bounds.map { "\ncanvasBounds: [\($0)]" } ?? "")
+                    + (baseline.map { "\ncanvasBaseline: [\($0)]" } ?? "")
             }
         } catch let error as ArgumentError {
             return Self.errorResult(error.reason)
@@ -5127,6 +5234,11 @@ public actor MCPAdapter {
             let spec: Data
             do { spec = try JSONEncoder().encode(Value.object(envelope)) }
             catch { return Self.errorResult("invalidArguments") }
+            if try Self.optionalBoolArg(arguments, "dryRun") == true {
+                return await measureFormula(docId: docId, bytes: bytes, spec: spec,
+                                            capability: "formulas" + (envelope["placeBy"] == nil ? "" : "+placeBy")
+                                                + (envelope["styleBase"] == nil ? "" : "+styleBase"))
+            }
             // An app without `placeBy` would ignore the key and place by the baseline; one
             // without `styleBase` would take the user's text style; one without `formulaAnchor`
             // would store no anchor.
@@ -5180,6 +5292,23 @@ public actor MCPAdapter {
     /// nothing with the request's own bytes: then nothing is written (a pointless write bumps
     /// `seq` for every subscriber and spends the agent's one `undo_last_edit`) and the reply says
     /// `unchanged: true`, without a `seq`.
+    /// `add_formula` with `dryRun: true` (S16): the device typesets and places it on a copy, and
+    /// the reply is what it measured with `dryRun: true` — nothing is written.
+    private func measureFormula(docId: String, bytes: Data, spec: Data, capability: String) async -> CallTool.Result {
+        let out: DeviceCommandBroker.StrokeOpReply
+        do {
+            out = try await broker.requestStrokeOp(docId: docId, docBytes: bytes, spec: spec, capability: capability)
+        } catch let error as DeviceCommandBroker.DeviceCommandError {
+            return Self.strokeOpErrorResult(error)
+        } catch {
+            return Self.errorResult("deviceFailed: \(error)")
+        }
+        var reply = out.meta.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        reply["id"] = nil  // nothing was added: there is no element to name
+        reply["dryRun"] = true
+        return Self.textResult(Self.jsonText(reply))
+    }
+
     private func relayFormulaWrite(docId: String, bytes: Data, spec: Data,
                                    capability: String = "formulas") async -> CallTool.Result {
         let out: DeviceCommandBroker.StrokeOpReply
@@ -5855,10 +5984,57 @@ public actor MCPAdapter {
     }
 
     /// An arrow's nodes, as add_arrow and reshape_arrow take them and list_arrows reports them.
+    /// What a person can do to bring back the device that left, by its kind (D7: the advice about
+    /// a locked screen was given in every failure, and the only device was a Mac with its screen
+    /// on). nil (an app that does not say its kind) keeps the general advice.
+    /// "a Mac", "an iPad", "an iPhone" — a kind word as a person reads it.
+    static func deviceKindWithArticle(_ kind: String) -> String {
+        switch kind {
+        case "mac": return "a Mac"
+        case "ipad": return "an iPad"
+        case "iphone": return "an iPhone"
+        default: return "a \(kind)"
+        }
+    }
+
+    static func reconnectAdvice(forKind kind: String?) -> String {
+        switch kind {
+        case "mac":
+            return ". A Mac app reconnects by itself within seconds; if it does not, check that it "
+                + "is running with the mirror enabled, and call again"
+        case "ipad", "iphone":
+            return ". \(Self.deviceKindWithArticle(kind!).prefix(1).uppercased() + Self.deviceKindWithArticle(kind!).dropFirst()) disconnects when its screen locks; unlock it with the app in front "
+                + "(mirror enabled) and call again"
+        default:
+            return ". A phone or tablet disconnects when its screen locks; unlock it with the app "
+                + "in front (mirror enabled) and call again"
+        }
+    }
+
+    /// `cornerRadius` on add_arrow and reshape_arrow (S15).
+    static var arrowCornerRadiusProperty: Value {
+        .object(["type": "number", "description": "Draw every corner point between two straight pieces rounded with this radius, in canvas points (0 = sharp, the default). The points stay the sharp corners; the fillets are quarter circles, smaller where a piece is too short. Stored on the arrow (list_arrows' `cornerRadius`); reshape_arrow takes it alone too."])
+    }
+
+    /// `startInset` / `endInset` on add_arrow and reshape_arrow (S20).
+    static func arrowInsetProperty(end: String) -> Value {
+        .object(["type": "number", "description": "Pull the \(end) back along the line by this many canvas points (0–10000): the \(end) point moves to the point of the drawn line that far from it, so a line drawn between two centres stops short of a dot or a cross there. It must stay inside the \(end)'s own piece of the line. Not for a closed path."])
+    }
+
+    /// `dryRun` on add_text / add_formula (S16).
+    static func dryRunProperty(of kind: String) -> Value {
+        .object(["type": "boolean", "description": "true: measure the \(kind) as this call would place it — the reply has its canvasBounds and canvasBaseline and dryRun: true — and write NOTHING. Needs a device."])
+    }
+
+    /// The most points (`canvasPoints`) or nodes (`nodes`) an arrow takes — the app's
+    /// `ArrowAuthoring.maxNodes` (`StrokePolyline.defaultMaxPoints`); one more is refused by the
+    /// device as `invalidSpec`. Said in the descriptions (S22: only the refusal said it).
+    static let arrowMaxPoints = 4000
+
     static var arrowNodesProperty: Value {
         .object([
             "type": "array",
-            "description": "At least two nodes, start first: {canvasX, canvasY, type?, join?, miterLimit?, roundness?}. type corner (default; a sharp point), smooth (the curve passes through smoothly — centripetal Catmull-Rom from the neighbours; roundness 0–2 scales its tangent, 1 the default). Instead of canvasPoints.",
+            "description": "At least two nodes and at most \(MCPAdapter.arrowMaxPoints), start first: {canvasX, canvasY, type?, join?, miterLimit?, roundness?}. type corner (default; a sharp point), smooth (the curve passes through smoothly — centripetal Catmull-Rom from the neighbours; roundness 0–2 scales its tangent, 1 the default). Instead of canvasPoints.",
             "items": .object([
                 "type": "object",
                 "properties": .object([
@@ -5911,9 +6087,9 @@ public actor MCPAdapter {
                 return Self.errorResult("unknownDoc")
             }
             var envelope: [String: Value] = ["op": .string(op)]
-            let keys = op == "reshapeArrow" ? ["arrowId", "canvasPoints", "nodes", "closed", "filled"]
+            let keys = op == "reshapeArrow" ? ["arrowId", "canvasPoints", "nodes", "closed", "filled", "startInset", "endInset", "cornerRadius"]
                 : op == "addShape"
-                ? ["shape", "canvasRect", "canvasX", "canvasY", "radius", "diameter", "canvasPoints", "filled",
+                ? ["shape", "canvasRect", "cornerRadius", "canvasX", "canvasY", "radius", "diameter", "canvasPoints", "filled",
                    "drawnWidth", "dashPattern", "color", "colorAppearance", "layer", "preset", "keepsWidth", "opacity",
                    "dashAlignment", "dashCorners", "dashAnchor", "dashOffset", "cornerJoin", "cornerMiterLimit", "tags",
                    "styleBase", "fillColor", "fillOpacity"]
@@ -5922,7 +6098,7 @@ public actor MCPAdapter {
                    "headLength", "headAngle", "endHeadLength", "endHeadAngle", "headsLinked",
                    "dashPattern", "color", "colorAppearance", "layer", "preset", "keepsWidth", "opacity",
                    "dashAlignment", "dashCorners", "dashAnchor", "dashEndsOn", "dashOffset", "cornerJoin", "cornerMiterLimit", "tags",
-                   "styleBase", "closed", "filled", "fillColor", "fillOpacity"]
+                   "styleBase", "closed", "filled", "fillColor", "fillOpacity", "startInset", "endInset", "cornerRadius"]
                 : ["ids", "startHead", "endHead", "startAnchor", "endAnchor", "drawnWidth",
                    "headLength", "headAngle", "endHeadLength", "endHeadAngle", "headsLinked",
                    "dashPattern", "color", "colorAppearance", "opacity", "preset", "keepsWidth",
@@ -5947,7 +6123,10 @@ public actor MCPAdapter {
                                                        capability: (tagged ? "arrows+arrowTags" : "arrows")
                                                            + (envelope["styleBase"] == nil ? "" : "+styleBase")
                                                            + (closes ? "+closedPaths" : "")
-                                                           + (Self.namesAFill(envelope) ? "+fillColor" : ""))
+                                                           + (Self.namesAFill(envelope) ? "+fillColor" : "")
+                                                           + (envelope["cornerRadius"] != nil ? "+cornerRadius" : "")
+                                                           // An app without it would draw the ends on the points.
+                                                           + (envelope["startInset"] != nil || envelope["endInset"] != nil ? "+arrowInsets" : ""))
             } catch let error as DeviceCommandBroker.DeviceCommandError {
                 return Self.strokeOpErrorResult(error)
             } catch {
@@ -6711,6 +6890,147 @@ public actor MCPAdapter {
         var arguments: [String: Value]
     }
 
+    // MARK: - listing filters (S17)
+
+    static var listingFilterIdsProperty: Value {
+        .object(["type": "array", "items": .object(["type": "string"]),
+                 "description": "Only these elements (their ids). Omitted: every element."])
+    }
+    static var listingFilterTagsProperty: Value {
+        .object(["type": "array", "items": .object(["type": "string"]),
+                 "description": "Only elements carrying these tags (see `match`). With `ids` as well, an element must satisfy both."])
+    }
+    static var listingFilterMatchProperty: Value {
+        .object(["type": "string", "enum": .array(["any", "all"].map(Value.string)),
+                 "description": "With `tags`: `any` (default) — at least one of them; `all` — every one."])
+    }
+    static var listingFilterFieldsProperty: Value {
+        .object(["type": "array", "items": .object(["type": "string"]),
+                 "description": "Only these fields of each entry, e.g. [\"id\", \"text\", \"canvasBounds\"]; `id` is always kept. Omitted: every field."])
+    }
+
+    /// Narrows a listing's JSON array to the elements `ids` / `tags` name and each entry to
+    /// `fields` (S17: a listing was all or nothing — 60 texts with every style field, about
+    /// 30 kB, to read the boxes of one card). Done on the device's answer, so every app that
+    /// lists answers it, and the device's work is unchanged. An error passes through; a
+    /// listing that is not a JSON array of objects is left as it is.
+    static func filteredListing(_ result: CallTool.Result, _ arguments: [String: Value]?) -> CallTool.Result {
+        guard result.isError != true else { return result }
+        let ids = arguments?["ids"]?.arrayValue?.compactMap(\.stringValue)
+        let tags = arguments?["tags"]?.arrayValue?.compactMap(\.stringValue)
+        let fields = arguments?["fields"]?.arrayValue?.compactMap(\.stringValue)
+        let matchAll = arguments?["match"]?.stringValue == "all"
+        if let match = arguments?["match"]?.stringValue, match != "any", match != "all" {
+            return errorResult("invalidArgument: match must be \"any\" or \"all\"")
+        }
+        guard ids != nil || tags != nil || fields != nil else { return result }
+        guard let data = text(of: result).data(using: .utf8),
+              case .array(let entries)? = try? JSONDecoder().decode(Value.self, from: data) else { return result }
+        let idSet = ids.map(Set.init)
+        let wanted = tags.map(Set.init)
+        let kept: [Value] = entries.compactMap { entry in
+            guard case .object(var object) = entry else { return entry }
+            if let idSet, !(object["id"]?.stringValue.map(idSet.contains) ?? false) { return nil }
+            if let wanted, !wanted.isEmpty {
+                let has = Set(object["tags"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+                if matchAll ? !wanted.isSubset(of: has) : wanted.isDisjoint(with: has) { return nil }
+            }
+            if let fields {
+                let keep = Set(fields).union(["id"])
+                object = object.filter { keep.contains($0.key) }
+            }
+            return .object(object)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let out = try? encoder.encode(Value.array(kept)) else { return result }
+        return CallTool.Result(content: [.text(text: String(decoding: out, as: UTF8.self), annotations: nil, _meta: nil)])
+    }
+
+    /// A refusal while an op's `fromOp` references are resolved (S10).
+    struct OpResultReferenceError: Error { let message: String }
+
+    /// An earlier op's result as the fields its entry in `results` will have: a write's
+    /// structured reply (its seq not known yet), a read's JSON.
+    static func batchResultFields(text: String, pending: ((Int) -> String)?) -> Value? {
+        if let pending { return structuredReply(pending(0), seq: nil) }
+        if let data = text.data(using: .utf8), let json = try? JSONDecoder().decode(Value.self, from: data),
+           json.objectValue != nil || json.arrayValue != nil { return json }
+        return nil
+    }
+
+    /// Replaces every `{"fromOp": n, "field": "…", "index"?: k}` among `arguments`' values — at
+    /// the top level, or as an entry of a list, where a list value is spliced in — by that field
+    /// of op n's result. Pure, so the rules are testable without a device (S10).
+    static func substitutingOpResults(_ arguments: [String: Value], earlier: [Value?], opIndex: Int)
+        -> Result<[String: Value], OpResultReferenceError> {
+        func reference(_ value: Value) -> (op: Int, field: String, index: Int?)?? {
+            guard case .object(let fields) = value, fields["fromOp"] != nil else { return .some(nil) }
+            guard fields.keys.allSatisfy({ ["fromOp", "field", "index"].contains($0) }),
+                  let op = fields["fromOp"]?.intValue, case .string(let field)? = fields["field"] else {
+                return nil
+            }
+            let index: Int?
+            if let raw = fields["index"] {
+                guard let i = raw.intValue else { return nil }
+                index = i
+            } else {
+                index = nil
+            }
+            return .some((op, field, index))
+        }
+        func resolve(_ ref: (op: Int, field: String, index: Int?), at path: String) -> Result<Value, OpResultReferenceError> {
+            guard ref.op >= 0, ref.op < opIndex else {
+                return .failure(.init(message: "invalidArgument: \(path) names fromOp \(ref.op) — an op can use only the results of ops BEFORE it (0…\(opIndex - 1))"))
+            }
+            guard case .object(let fields)? = earlier[ref.op], let value = fields[ref.field] else {
+                let known = (earlier[ref.op]?.objectValue?.keys.sorted() ?? []).joined(separator: ", ")
+                return .failure(.init(message: "invalidArgument: \(path) names field \"\(ref.field)\" of op \(ref.op), whose result has "
+                                      + (known.isEmpty ? "no fields" : "only: \(known)")))
+            }
+            guard let index = ref.index else { return .success(value) }
+            guard case .array(let list) = value, list.indices.contains(index) else {
+                return .failure(.init(message: "invalidArgument: \(path) names index \(index) of op \(ref.op)'s \(ref.field), which "
+                                      + (value.arrayValue.map { "has \($0.count) entries" } ?? "is not a list")))
+            }
+            return .success(list[index])
+        }
+        var out = arguments
+        for (key, value) in arguments {
+            let path = "arguments.\(key)"
+            switch reference(value) {
+            case nil:
+                return .failure(.init(message: "invalidArgument: \(path) — a reference is {fromOp, field, index?} with fromOp and index whole numbers and field a string"))
+            case .some(let ref?):
+                switch resolve(ref, at: path) {
+                case .failure(let e): return .failure(e)
+                case .success(let v): out[key] = v
+                }
+            case .some(nil):
+                guard case .array(let items) = value else { continue }
+                var flat: [Value] = []
+                var changed = false
+                for (i, item) in items.enumerated() {
+                    switch reference(item) {
+                    case nil:
+                        return .failure(.init(message: "invalidArgument: \(path)[\(i)] — a reference is {fromOp, field, index?}"))
+                    case .some(nil):
+                        flat.append(item)
+                    case .some(let ref?):
+                        changed = true
+                        switch resolve(ref, at: "\(path)[\(i)]") {
+                        case .failure(let e): return .failure(e)
+                        case .success(.array(let list)): flat.append(contentsOf: list)
+                        case .success(let v): flat.append(v)
+                        }
+                    }
+                }
+                if changed { out[key] = .array(flat) }
+            }
+        }
+        return .success(out)
+    }
+
     private func callBatch(_ arguments: [String: Value]?) async -> CallTool.Result {
         do {
             let docId = try Self.nonEmptyStringArg(arguments, "docId")
@@ -6766,22 +7086,60 @@ public actor MCPAdapter {
                 }
                 let context = BatchContext(docId: docId, bytes: original)
                 var replies: [(text: String, pending: ((Int) -> String)?)] = []
+                // S12: a device that keeps the working document decoded between ops — then those
+                // ops pass a token instead of the document (`DeviceCommandBroker.BatchSessionPin`).
+                let pin: DeviceCommandBroker.BatchSessionPin? =
+                    await broker.anyDeviceOffers("batchSessions") ? .init(id: UUID().uuidString) : nil
+                // A batch that stops with the document still kept on the device lets it go.
+                defer {
+                    if let pin, Self.isBatchSessionToken(context.bytes) {
+                        let broker = self.broker
+                        Task { _ = try? await DeviceCommandBroker.$batchSession.withValue(pin) {
+                            try await broker.requestStrokeOp(docId: docId, docBytes: Data(),
+                                                             spec: Data(#"{"op":"endBatch"}"#.utf8))
+                        } }
+                    }
+                }
                 for (index, op) in ops.enumerated() {
                     // The caller gave up (its timeout, a cancel): stop here. A device op does not
                     // notice a cancel by itself, and a batch that ran on and wrote would be drawn
                     // a second time by the caller that was told nothing.
                     if Task.isCancelled { return Self.errorResult("cancelled — the batch wrote NOTHING") }
-                    let (resolved, unresolved, refusal) = await resolvingDocRefs(op.arguments)
+                    // S10: an argument may name an earlier op's result. Replies are only COMPLETE
+                    // at the end (a write's seq), but what the op made is known as soon as it ran.
+                    let earlier = replies.map { Self.batchResultFields(text: $0.text, pending: $0.pending) }
+                    let withResults: [String: Value]
+                    switch Self.substitutingOpResults(op.arguments, earlier: earlier, opIndex: index) {
+                    case .success(let arguments): withResults = arguments
+                    case .failure(let refusal): return Self.batchFailure(index, op.tool, Self.errorResult(refusal.message))
+                    }
+                    let (resolved, unresolved, refusal) = await resolvingDocRefs(withResults)
                     if let refusal { return Self.batchFailure(index, op.tool, refusal) }
+                    let inSession = pin != nil && Self.runsInBatchSession(op.tool, resolved ?? [:])
+                    if !inSession, let pin, Self.isBatchSessionToken(context.bytes) {
+                        // This op reads the document's bytes itself: the device encodes them now.
+                        switch await materializedBatchBytes(docId: docId, token: context.bytes, pin: pin) {
+                        case .success(let real): context.bytes = real
+                        case .failure(let failure): return Self.batchFailure(index, op.tool, failure.result)
+                        }
+                    }
                     context.pendingReply = nil
                     let result = try await Self.$activeBatch.withValue(context) {
-                        try await dispatchCallTool(name: op.tool, arguments: resolved, unresolvedKeys: unresolved)
+                        try await DeviceCommandBroker.$batchSession.withValue(inSession ? pin : nil) {
+                            try await dispatchCallTool(name: op.tool, arguments: resolved, unresolvedKeys: unresolved)
+                        }
                     }
                     if result.isError == true {
                         let explained = await enrichedError(result, tool: op.tool, arguments: resolved)
                         return Self.batchFailure(index, op.tool, explained)
                     }
                     replies.append((Self.text(of: result), context.pendingReply))
+                }
+                if let pin, Self.isBatchSessionToken(context.bytes) {
+                    switch await materializedBatchBytes(docId: docId, token: context.bytes, pin: pin) {
+                    case .success(let real): context.bytes = real
+                    case .failure(let failure): return Self.errorResult("batchFailed: \(Self.text(of: failure.result)) — the batch wrote NOTHING")
+                    }
                 }
 
                 func reply(seq: Int?) -> CallTool.Result {
@@ -6870,6 +7228,47 @@ public actor MCPAdapter {
     }
 
     /// A batch that stopped at op `index`: which op, its own reason, and that nothing was written.
+    // MARK: - batch sessions (S12)
+
+    /// The tools whose handlers only hand the document to a device and take back what it made —
+    /// never reading the bytes themselves — and so can run on a session's token. Every other tool
+    /// gets the real bytes first (`materializedBatchBytes`).
+    static let batchSessionTools: Set<String> = [
+        "add_arrow", "add_shape", "reshape_arrow", "restyle_arrows", "add_formula", "edit_formula",
+        "transform_elements", "tag_elements", "find_elements", "list_arrows", "list_texts",
+        "list_formulas", "copy_elements",
+    ]
+
+    static func runsInBatchSession(_ tool: String, _ arguments: [String: Value]) -> Bool {
+        // add_text only on its device path (a plain call is written by the server itself).
+        if tool == "add_text" { return hasStyleArgs(arguments) || arguments["dryRun"]?.boolValue == true }
+        return batchSessionTools.contains(tool)
+    }
+
+    /// The app's `AgentBatchSession.tokenPrefix`: bytes that stand for a document kept on a device.
+    static let batchSessionTokenPrefix = Data("InfinitySketchBatchSession:".utf8)
+    static func isBatchSessionToken(_ bytes: Data) -> Bool { bytes.starts(with: batchSessionTokenPrefix) }
+
+    /// The real bytes of the document a session keeps, encoded once by the device that keeps it.
+    private func materializedBatchBytes(docId: String, token: Data,
+                                        pin: DeviceCommandBroker.BatchSessionPin) async -> Result<Data, BatchSessionFailure> {
+        do {
+            let out = try await DeviceCommandBroker.$batchSession.withValue(pin) {
+                try await broker.requestStrokeOp(docId: docId, docBytes: token, spec: Data(#"{"op":"materializeBatch"}"#.utf8))
+            }
+            guard !Self.isBatchSessionToken(out.bytes), !out.bytes.isEmpty else {
+                return .failure(.init(result: Self.errorResult("deviceFailed: the device did not hand back the document")))
+            }
+            return .success(out.bytes)
+        } catch let error as DeviceCommandBroker.DeviceCommandError {
+            return .failure(.init(result: Self.strokeOpErrorResult(error)))
+        } catch {
+            return .failure(.init(result: Self.errorResult("deviceFailed: \(error)")))
+        }
+    }
+
+    struct BatchSessionFailure: Error { let result: CallTool.Result }
+
     private static func batchFailure(_ index: Int, _ tool: String, _ result: CallTool.Result) -> CallTool.Result {
         errorResult("batchFailed: ops[\(index)] (\(tool)) — \(text(of: result)) — the batch wrote NOTHING")
     }
@@ -7043,6 +7442,8 @@ public actor MCPAdapter {
                                                            if: wantsFormulas) + (namesStyleBase ? "+styleBase" : "")
                                                            + (closesAPath ? "+closedPaths" : "")
                                                            + (namesAFill ? "+fillColor" : "")
+                                                           // An app without it would fit everything (D6).
+                                                           + (arguments?["fitTags"] != nil ? "+fitTags" : "")
                                                            // An app without it would ignore `forFile` and
                                                            // hand back an image a quarter the size.
                                                            + (export ? "+exportRender" : "")
@@ -7181,7 +7582,7 @@ public actor MCPAdapter {
 
     private static let renderSpecParameterNames = [
         "include", "strokeIds", "strokes", "canvasRect", "padding", "background", "axes", "maxPixels",
-        "scale", "appearance", "colorAppearance", "arrowIds", "arrows", "restyle", "formulaIds",
+        "scale", "appearance", "colorAppearance", "arrowIds", "arrows", "restyle", "formulaIds", "fitTags",
     ]
 
     // MARK: - Stroke-editing tools (spec 2026-07-14):
@@ -8307,13 +8708,17 @@ public actor MCPAdapter {
                 }
             }
             let spec: Data
-            do { spec = try JSONEncoder().encode(Value.object(["op": .string("diffDocs")])) }
+            let details = try Self.optionalBoolArg(arguments, "details") ?? false
+            var envelope: [String: Value] = ["op": .string("diffDocs")]
+            if details { envelope["details"] = .bool(true) }
+            do { spec = try JSONEncoder().encode(Value.object(envelope)) }
             catch { return Self.errorResult("invalidArguments") }
             let out: DeviceCommandBroker.StrokeOpReply
             do {
                 // The base is a WHOLE DOCUMENT and travels as a bundle part (see `OpSpecBundle`).
                 out = try await broker.requestStrokeOp(docId: docId, docBytes: docBytes, spec: spec,
-                                                       capability: "diffDocs", specParts: [.base: baseBytes])
+                                                       capability: details ? "diffDocs+diffDetails" : "diffDocs",
+                                                       specParts: [.base: baseBytes])
             } catch let error as DeviceCommandBroker.DeviceCommandError {
                 return Self.strokeOpErrorResult(error)
             } catch {
@@ -8747,7 +9152,7 @@ public actor MCPAdapter {
                 return Self.errorResult("unknownDoc")
             }
             var envelope: [String: Value] = ["op": .string("transformElements")]
-            for key in ["strokeIds", "textIds", "imageIds", "arrowIds", "formulaIds", "canvasTranslate", "scale", "rotate", "canvasAnchor"] {
+            for key in ["strokeIds", "textIds", "imageIds", "arrowIds", "formulaIds", "canvasTranslate", "scale", "rotate", "canvasAnchor", "positionsOnly"] {
                 if let value = arguments?[key], !value.isNull { envelope[key] = value }
             }
             // Names arrows only with a NON-EMPTY list: `arrowIds: []` must not exclude an older
@@ -8769,7 +9174,9 @@ public actor MCPAdapter {
                 out = try await broker.requestStrokeOp(docId: docId, docBytes: bytes, spec: spec,
                                                        capability: Self.joiningFormulas(
                                                            namesArrows ? "transformElements+arrows" : "transformElements",
-                                                           if: namesFormulas))
+                                                           if: namesFormulas)
+                                                           // An app without it would scale every element (S18).
+                                                           + (envelope["positionsOnly"]?.boolValue == true ? "+positionsOnly" : ""))
             } catch let error as DeviceCommandBroker.DeviceCommandError {
                 return Self.strokeOpErrorResult(error)
             } catch {
@@ -8998,6 +9405,7 @@ public actor MCPAdapter {
         // "what is there", and free here (the same in-memory read `list_open_docs` does).
         let live = await manager.liveInfo()
         let created = await manager.creationDates()
+        let revisions = await manager.revisions()
         let formatter = ISO8601DateFormatter()
         let payload = entries
             .sorted { $0.modifiedAt > $1.modifiedAt }
@@ -9012,6 +9420,7 @@ public actor MCPAdapter {
                 ]
                 // Absent when unknown — a document held since before the record was kept.
                 if let date = created[entry.id] { row["createdAt"] = formatter.string(from: date) }
+                if let revision = revisions[entry.id] { row["revision"] = revision }
                 return row
             }
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),

@@ -258,6 +258,31 @@ public actor DeviceCommandBroker {
 
     @TaskLocal public static var servedBy: ServedBy?
 
+    /// A batch whose working document a device keeps decoded between its ops (the drawing agents'
+    /// note S12; the app's `AgentBatchSession`). Set by `batch` around each op that can run in it:
+    /// the request then names the session in its spec, goes only to a device that offers
+    /// `batchSessions` — and, from the second op on, only to the device that holds the session,
+    /// since the token that stands for the document means nothing anywhere else.
+    public final class BatchSessionPin: @unchecked Sendable {
+        public let id: String
+        /// The device holding the session, from the first op it answered.
+        public var deviceId: String?
+        public init(id: String) { self.id = id }
+    }
+    @TaskLocal public static var batchSession: BatchSessionPin?
+
+    /// The spec with `batchSession` added.
+    static func specNamingSession(_ spec: Data, _ id: String) -> Data {
+        guard var object = (try? JSONSerialization.jsonObject(with: spec)) as? [String: Any] else { return spec }
+        object["batchSession"] = id
+        return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? spec
+    }
+
+    /// Whether any connected device offers `capability` (`batch` asks for `batchSessions`).
+    public func anyDeviceOffers(_ capability: String) -> Bool {
+        connections.contains { $0.capabilities.contains(capability) }
+    }
+
     /// The kind a connection said in its hello (`kind:mac`), nil for an app that does not say.
     private static func kind(of connection: Connection) -> String? {
         connection.capabilities.first { $0.hasPrefix(kindPrefix) }.map { String($0.dropFirst(kindPrefix.count)) }
@@ -290,6 +315,10 @@ public actor DeviceCommandBroker {
     private var deviceWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     /// When the last connected device left; nil while one is connected, and before the first.
     private var lastDeviceLeftAt: ContinuousClock.Instant?
+    /// The kind (`mac`, `ipad`, `iphone`) the last device to leave said in its hello; nil for an
+    /// app that does not say. For the `noDeviceAvailable` text: a Mac does not lock its screen
+    /// the way a tablet does, and the advice must not send the person to one (D7).
+    public private(set) var lastDeviceLeftKind: String?
 
     /// Requests waiting for a device right now.
     public var requestsWaitingForADevice: Int { deviceWaiters.count }
@@ -302,6 +331,23 @@ public actor DeviceCommandBroker {
 
     /// The wait a request that found no device was given, for the error text.
     public var configuredDeviceWait: Duration { deviceWait }
+
+    /// How long a request waits for a device that left only MOMENTS ago — four times `deviceWait`
+    /// (a minute in the server binary, zero in every test). The drawing agents' note D7: the Mac
+    /// app left in the middle of drawing runs and came back after 25 to 60 s (its reconnect
+    /// backoff), so a 15 s wait failed calls that a little more patience would have served.
+    /// Used (1) when a request finds no device and the last one left less than this long ago,
+    /// and (2) when the device a request was sent to disconnects before answering and no other
+    /// device can take the op: it is sent again, once, to the device that comes back — the
+    /// reply already says that nothing was written, so sending it again cannot apply it twice.
+    public var reconnectWait: Duration { deviceWait * 4 }
+
+    /// The wait for a device that a request finding none gets now: `reconnectWait` while the last
+    /// device left within it, else `deviceWait`.
+    public var currentDeviceWait: Duration {
+        guard let left = lastDeviceLeftAt, ContinuousClock.now - left < reconnectWait else { return deviceWait }
+        return reconnectWait
+    }
 
     /// A length of time as the error text says it: seconds while it is short, then minutes, hours.
     public nonisolated static func worded(_ duration: Duration) -> String {
@@ -507,8 +553,12 @@ public actor DeviceCommandBroker {
     /// requests immediately with .deviceDisconnected.
     public func unregister(connectionId: UUID) {
         let hadDevices = !connections.isEmpty
+        let leaving = connections.first { $0.id == connectionId }
         connections.removeAll { $0.id == connectionId }
-        if hadDevices, connections.isEmpty { lastDeviceLeftAt = .now }
+        if hadDevices, connections.isEmpty {
+            lastDeviceLeftAt = .now
+            lastDeviceLeftKind = leaving.flatMap(Self.kind(of:))
+        }
         lastSentDocs[connectionId] = nil
         let affected = pending.filter { $0.value.connectionId == connectionId }.map(\.key)
         for requestId in affected {
@@ -557,6 +607,30 @@ public actor DeviceCommandBroker {
         docId: String, docBytes: Data, spec: Data, capability: String = "authorStrokes",
         specParts: [OpSpecBundleWire.Field: Data] = [:], takesDocumentLock: Bool = true
     ) async throws -> StrokeOpReply {
+        // Inside a batch session: name it, ask a device that keeps sessions, and once one holds
+        // it, that device only (`BatchSessionPin`). No blob omission: the bytes may be a token.
+        if let pin = Self.batchSession {
+            return try await performRequest(
+                docId: docId, capability: capability + "+batchSessions", timeout: strokeOpTimeout,
+                deviceId: pin.deviceId, sentBytes: docBytes, takesDocumentLock: takesDocumentLock
+            ) { broker, connection, requestId in
+                pin.deviceId = connection.deviceId   // the device that holds the session from now on
+                var payload: (bytes: Data, kind: String?) = (docBytes, nil)
+                var parts = specParts
+                var inlineSpec = Self.specNamingSession(spec, pin.id)
+                if inlineSpec.count > OpSpecBundleWire.inlineSpecLimit {
+                    parts[.spec] = inlineSpec
+                    inlineSpec = Data("{}".utf8)
+                }
+                if !parts.isEmpty {
+                    payload = (OpSpecBundle(primary: payload.bytes, primaryKind: nil, parts: parts).encoded(), OpSpecBundleWire.kind)
+                }
+                connection.send(.strokeOpRequest(requestId: requestId, docId: docId,
+                                                 payload: .inline(payload.bytes), spec: inlineSpec,
+                                                 payloadKind: payload.kind,
+                                                 notAfter: Self.deadline(after: broker.strokeOpTimeout)))
+            }
+        }
         do {
             return try await sendStrokeOp(docId: docId, docBytes: docBytes, spec: spec,
                                           capability: capability, specParts: specParts,
@@ -779,8 +853,9 @@ public actor DeviceCommandBroker {
     ) async throws -> StrokeOpReply {
         // No device connected at all: wait a little for one (`deviceWait`).
         if deviceId == nil, deviceWait > .zero, connections.isEmpty {
-            let deadline = ContinuousClock.now.advanced(by: deviceWait)
-            ServerLog.verbose("[DeviceCommandBroker] \(capability) on '\(docId)': no device connected; waiting up to \(deviceWait) for one")
+            let wait = currentDeviceWait
+            let deadline = ContinuousClock.now.advanced(by: wait)
+            ServerLog.verbose("[DeviceCommandBroker] \(capability) on '\(docId)': no device connected; waiting up to \(wait) for one")
             while connections.isEmpty, ContinuousClock.now < deadline {
                 await waitForARegistration(until: deadline)
             }
@@ -900,7 +975,18 @@ public actor DeviceCommandBroker {
             // while one device is updated and another is not, the older one may be the one that
             // spoke last, and it refuses a newer document before the op touches anything — with
             // the updated device connected and able the whole time.
-            guard let next = pick(excluding: [first.id]) else {
+            var next = pick(excluding: [first.id])
+            if next == nil, error == .deviceDisconnected, deviceWait > .zero {
+                // The only device went away mid-op (D7): wait for it — or any capable one — to
+                // come back, and send the op again there.
+                let deadline = ContinuousClock.now.advanced(by: reconnectWait)
+                ServerLog.verbose("[DeviceCommandBroker] \(capability) on '\(docId)': the device left before answering; waiting up to \(reconnectWait) for one to come back")
+                while next == nil, ContinuousClock.now < deadline {
+                    await waitForARegistration(until: deadline)
+                    next = pick(excluding: [first.id])
+                }
+            }
+            guard let next else {
                 throw error
             }
             ServerLog.verbose("[DeviceCommandBroker] \(capability) on '\(docId)' failed (\(error)); retrying once on another device")

@@ -41,9 +41,11 @@ enum AgentGuide {
       connected app, and a phone or tablet stops when its screen locks. While you call tools the \
       server keeps its own machine awake and asks the connected devices to keep their screens \
       on, until ten minutes after your last call. A call that finds no device waits 15 seconds \
-      for one before it fails `noDeviceAvailable`, and the error says how long ago the last \
-      device left: ask the person to unlock the device — it reconnects within seconds — and \
-      call again.
+      for one (a minute when the last device left moments ago) before it fails \
+      `noDeviceAvailable`, and the error says which kind of device left and how long ago: ask \
+      the person to unlock a phone or tablet — it reconnects within seconds — and call again. \
+      A call whose device leaves before it answers is sent once more, by the server, to the \
+      device that comes back within that minute: nothing was written by the first try.
 
     ## Where to put things
 
@@ -177,7 +179,8 @@ enum AgentGuide {
     points and a light-canonical `color`. Two `canvasPoints` make a straight arrow, more make \
     sharp corners (an L or Z connector); `nodes` instead give each point a type — `corner` \
     or `smooth` (the curve passes through it smoothly, an S-curve from a few points; Edit arc \
-    writes these). Place \
+    writes these). An arrow takes at most 4000 points or nodes: thin a plotted curve first, \
+    keeping its turning points. Place \
     one with `add_arrow`, read them with `list_arrows` (`nodes`, and `canvasBounds` of the curve \
     as drawn), change one's shape with `reshape_arrow` (same id, style and order — read the \
     nodes, edit, send back), restyle with `restyle_arrows`, delete with `remove_arrow` \

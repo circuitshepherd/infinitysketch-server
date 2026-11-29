@@ -14,8 +14,10 @@ import WinSDK
 ///   execution-required (the second is what a Modern Standby machine honours); shown by
 ///   `powercfg /requests`. Handle-based on purpose: `SetThreadExecutionState` belongs to the
 ///   calling THREAD, and this is called from whichever thread the concurrency pool runs it on.
-/// - Linux: nothing is held (`isSupported` is false). A headless Linux host rarely has an idle
-///   standby; `docs/BACKLOG.md`.
+/// - Linux: `systemd-inhibit --what=idle`, held by a child process for as long as the work goes
+///   on — `systemd-inhibit … tail --pid=<server> -f /dev/null`, so the inhibitor also ends with
+///   the server however it ends, a crash included. On a host without systemd nothing is held, and
+///   the log says so once. Shown by `systemd-inhibit --list`.
 ///
 /// Only `main.swift` creates one. The library's default is `NoHostAwake`, so a test that calls a
 /// tool does not change the power state of the machine running the suite.
@@ -36,6 +38,22 @@ public final class SystemHostAwake: HostAwake, @unchecked Sendable {
         buffer.initialize(from: units, count: units.count)
         return buffer
     }()
+    #elseif os(Linux)
+    private var inhibitor: Process?
+    private var reportedMissing = false
+    /// Where `systemd-inhibit` is, searched on PATH (nil: not this host).
+    static func inhibitExecutable(path: String? = ProcessInfo.processInfo.environment["PATH"]) -> String? {
+        for dir in (path ?? "/usr/bin:/bin").split(separator: ":") {
+            let candidate = "\(dir)/systemd-inhibit"
+            if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
+        }
+        return nil
+    }
+    /// The inhibitor's arguments: idle only, as on the other platforms, for as long as `pid` runs.
+    static func inhibitArguments(pid: Int32) -> [String] {
+        ["--what=idle", "--who=infsketch-server", "--why=\(reason)", "--mode=block",
+         "tail", "--pid=\(pid)", "-f", "/dev/null"]
+    }
     #endif
 
     public init() {}
@@ -43,6 +61,8 @@ public final class SystemHostAwake: HostAwake, @unchecked Sendable {
     public static var isSupported: Bool {
         #if canImport(Darwin) || canImport(WinSDK)
         return true
+        #elseif os(Linux)
+        return inhibitExecutable() != nil
         #else
         return false
         #endif
@@ -81,6 +101,27 @@ public final class SystemHostAwake: HostAwake, @unchecked Sendable {
         }
         isSet = true
         ServerLog.timed("[power] this machine's idle standby is held off")
+        #elseif os(Linux)
+        guard inhibitor == nil else { return }
+        guard let executable = Self.inhibitExecutable() else {
+            if !reportedMissing {
+                reportedMissing = true
+                ServerLog.timed("[power] no systemd-inhibit on this host; its idle standby is not held off while an agent works")
+            }
+            return
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = Self.inhibitArguments(pid: ProcessInfo.processInfo.processIdentifier)
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            inhibitor = process
+            ServerLog.timed("[power] this machine's idle standby is held off")
+        } catch {
+            ServerLog.timed("[power] systemd-inhibit could not be started (\(error)); this machine may go to standby while an agent works")
+        }
         #endif
     }
 
@@ -96,6 +137,11 @@ public final class SystemHostAwake: HostAwake, @unchecked Sendable {
         _ = PowerClearRequest(request, PowerRequestSystemRequired)
         _ = PowerClearRequest(request, PowerRequestExecutionRequired)
         isSet = false
+        ServerLog.timed("[power] released")
+        #elseif os(Linux)
+        guard let process = inhibitor else { return }
+        if process.isRunning { process.terminate() }
+        inhibitor = nil
         ServerLog.timed("[power] released")
         #endif
     }
