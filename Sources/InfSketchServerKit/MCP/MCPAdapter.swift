@@ -2208,7 +2208,9 @@ public actor MCPAdapter {
         Tool(
             name: "add_shape",
             description: """
-                Places a closed shape as ONE object: a `rectangle` or `ellipse` (`canvasRect`), a \
+                Places a closed shape as ONE object: a `rectangle` (`canvasRect`, and \
+                `cornerRadius` for rounded corners: each a quarter circle of smooth points between \
+                two corner points where it meets the straight sides) or an `ellipse` (`canvasRect`), a \
                 `circle` (`canvasX`, `canvasY`, `radius`), a `polygon` (`canvasPoints`) or a solid \
                 `dot` (`canvasX`, `canvasY`, `diameter`). It is an ARROW object with a closed path — \
                 list_arrows shows it (`closed: true`), restyle_arrows, reshape_arrow, \
@@ -2239,6 +2241,7 @@ public actor MCPAdapter {
                                       "description": "What to place. Each shape takes its own geometry arguments and refuses the others by name."]),
                     "canvasRect": .object(["type": "array", "items": .object(["type": "number"]), "minItems": 4, "maxItems": 4,
                                            "description": "rectangle / ellipse: [x, y, width, height] of the line's center, in canvas points; width and height above 0. An ellipse is the one inscribed in it."]),
+                    "cornerRadius": .object(["type": "number", "description": "rectangle: round each corner by this radius, in canvas points, at most half the shorter side (more is clamped); 0 or omitted, sharp corners. The shape is then a closed path of points — the radius is not kept as a setting of its own."]),
                     "canvasX": .object(["type": "number", "description": "circle / dot: the center's x, in canvas points."]),
                     "canvasY": .object(["type": "number", "description": "circle / dot: the center's y, in canvas points."]),
                     "radius": .object(["type": "number", "description": "circle: the radius of the line's center, in canvas points, above 0. The ink reaches half a drawnWidth past it."]),
@@ -3918,7 +3921,12 @@ public actor MCPAdapter {
                 source, an image's pixels), "style" (everything else). `retagged` lists elements \
                 whose tags differ, `reordered` is true when the stacking of what both have \
                 differs, and `docFields` names the document's own fields that differ (grids, \
-                paper, export settings).
+                paper, export settings). With `details: true` also `details: {changed, removed, \
+                added}`: for each changed id `{field: {before, after}}` of the fields that differ \
+                (canvasBounds, text, spans, fontSize, color, latex, an arrow's nodes and style \
+                keys, tags …), and for each removed or added id what that element is (kind, \
+                canvasBounds, text or latex, tags and style) — a removed id no longer resolves in \
+                the document, so this is the only place to read it.
                 """,
             inputSchema: .object([
                 "type": "object",
@@ -3926,6 +3934,7 @@ public actor MCPAdapter {
                     "docId": .object(["type": "string", "description": "The document as it is now (its id, or its name when no other document has that name)."]),
                     "baseDocId": .object(["type": "string", "description": "The base: another document on this server (id, or unambiguous name)."]),
                     "basePath": .object(["type": "string", "description": "The base: an absolute path to a .infsketch file on the machine the server runs on."]),
+                    "details": .object(["type": "boolean", "description": "true: also the values — before and after for each changed field, and what each removed or added element is."]),
                 ]),
                 "required": .array(["docId"].map(Value.string)),
             ])
@@ -6057,7 +6066,7 @@ public actor MCPAdapter {
             var envelope: [String: Value] = ["op": .string(op)]
             let keys = op == "reshapeArrow" ? ["arrowId", "canvasPoints", "nodes", "closed", "filled", "startInset", "endInset"]
                 : op == "addShape"
-                ? ["shape", "canvasRect", "canvasX", "canvasY", "radius", "diameter", "canvasPoints", "filled",
+                ? ["shape", "canvasRect", "cornerRadius", "canvasX", "canvasY", "radius", "diameter", "canvasPoints", "filled",
                    "drawnWidth", "dashPattern", "color", "colorAppearance", "layer", "preset", "keepsWidth", "opacity",
                    "dashAlignment", "dashCorners", "dashAnchor", "dashOffset", "cornerJoin", "cornerMiterLimit", "tags",
                    "styleBase", "fillColor", "fillOpacity"]
@@ -6092,6 +6101,7 @@ public actor MCPAdapter {
                                                            + (envelope["styleBase"] == nil ? "" : "+styleBase")
                                                            + (closes ? "+closedPaths" : "")
                                                            + (Self.namesAFill(envelope) ? "+fillColor" : "")
+                                                           + (envelope["cornerRadius"] != nil ? "+cornerRadius" : "")
                                                            // An app without it would draw the ends on the points.
                                                            + (envelope["startInset"] != nil || envelope["endInset"] != nil ? "+arrowInsets" : ""))
             } catch let error as DeviceCommandBroker.DeviceCommandError {
@@ -8602,13 +8612,17 @@ public actor MCPAdapter {
                 }
             }
             let spec: Data
-            do { spec = try JSONEncoder().encode(Value.object(["op": .string("diffDocs")])) }
+            let details = try Self.optionalBoolArg(arguments, "details") ?? false
+            var envelope: [String: Value] = ["op": .string("diffDocs")]
+            if details { envelope["details"] = .bool(true) }
+            do { spec = try JSONEncoder().encode(Value.object(envelope)) }
             catch { return Self.errorResult("invalidArguments") }
             let out: DeviceCommandBroker.StrokeOpReply
             do {
                 // The base is a WHOLE DOCUMENT and travels as a bundle part (see `OpSpecBundle`).
                 out = try await broker.requestStrokeOp(docId: docId, docBytes: docBytes, spec: spec,
-                                                       capability: "diffDocs", specParts: [.base: baseBytes])
+                                                       capability: details ? "diffDocs+diffDetails" : "diffDocs",
+                                                       specParts: [.base: baseBytes])
             } catch let error as DeviceCommandBroker.DeviceCommandError {
                 return Self.strokeOpErrorResult(error)
             } catch {
