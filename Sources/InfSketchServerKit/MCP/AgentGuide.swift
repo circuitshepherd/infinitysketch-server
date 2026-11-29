@@ -41,9 +41,11 @@ enum AgentGuide {
       connected app, and a phone or tablet stops when its screen locks. While you call tools the \
       server keeps its own machine awake and asks the connected devices to keep their screens \
       on, until ten minutes after your last call. A call that finds no device waits 15 seconds \
-      for one before it fails `noDeviceAvailable`, and the error says how long ago the last \
-      device left: ask the person to unlock the device — it reconnects within seconds — and \
-      call again.
+      for one (a minute when the last device left moments ago) before it fails \
+      `noDeviceAvailable`, and the error says which kind of device left and how long ago: ask \
+      the person to unlock a phone or tablet — it reconnects within seconds — and call again. \
+      A call whose device leaves before it answers is sent once more, by the server, to the \
+      device that comes back within that minute: nothing was written by the first try.
 
     ## Where to put things
 

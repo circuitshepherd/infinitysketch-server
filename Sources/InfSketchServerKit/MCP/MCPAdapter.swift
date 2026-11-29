@@ -4481,7 +4481,7 @@ public actor MCPAdapter {
             // Nothing connected. Say what the caller cannot know: that this call already waited,
             // and how long the last device has been gone — "it left 20 s ago" and "it left two
             // hours ago" are different situations with the same word.
-            let waited = await broker.configuredDeviceWait
+            let waited = await broker.currentDeviceWait
             var clause = "no device is connected to this server"
             if let gone = await broker.lastDeviceLeftAgo {
                 let kind = await broker.lastDeviceLeftKind

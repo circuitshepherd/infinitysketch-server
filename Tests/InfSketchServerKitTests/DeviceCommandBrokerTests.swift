@@ -1458,6 +1458,34 @@ private actor OpenBox {
         } catch { Issue.record("got \(error)") }
     }
 
+    /// D7: the only device leaves before it answers a pure op, and comes back (a new connection)
+    /// within the reconnect wait: the op is sent again there and the caller gets its answer.
+    @Test func anOpWhoseDeviceLeftIsSentAgainToTheDeviceThatComesBack() async throws {
+        let broker = DeviceCommandBroker(deviceWait: .seconds(5))   // reconnect wait 20 s
+        let first = SentBox(), second = SentBox()
+        let a = UUID()
+        await broker.register(connectionId: a, capabilities: ["authorStrokes"]) { msg in Task { await first.set(msg) } }
+        let task = Task { try await broker.requestStrokeOp(docId: "D", docBytes: Data("B".utf8), spec: Data("{}".utf8)) }
+        _ = try #require(await first.awaitMessage(), "the first device is asked")
+        await broker.unregister(connectionId: a)
+        await broker.register(connectionId: UUID(), capabilities: ["authorStrokes"]) { msg in Task { await second.set(msg) } }
+        let again = try #require(await second.awaitMessage(), "the op is sent again to the device that came back")
+        guard case .strokeOpRequest(let rid, "D", _, _, _, _) = again else { Issue.record("wrong msg: \(again)"); return }
+        await broker.handleReply(requestId: rid, bytes: Data("R".utf8), failureReason: nil)
+        #expect(try await task.value.bytes == Data("R".utf8))
+    }
+
+    /// Right after the last device left, a request that finds none waits the longer reconnect
+    /// wait; long after, the ordinary one.
+    @Test func theWaitIsLongerRightAfterTheLastDeviceLeft() async {
+        let broker = DeviceCommandBroker(deviceWait: .seconds(5))
+        #expect(await broker.currentDeviceWait == .seconds(5), "no device ever left")
+        let a = UUID()
+        await broker.register(connectionId: a, capabilities: ["createDoc"]) { _ in }
+        await broker.unregister(connectionId: a)
+        #expect(await broker.currentDeviceWait == .seconds(20))
+    }
+
     /// The wording of an absence: seconds while it is short, minutes after that.
     @Test func anAbsenceIsWordedInSecondsThenMinutes() {
         #expect(DeviceCommandBroker.worded(.seconds(12)) == "12 s")

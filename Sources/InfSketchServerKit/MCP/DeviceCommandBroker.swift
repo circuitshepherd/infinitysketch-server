@@ -307,6 +307,23 @@ public actor DeviceCommandBroker {
     /// The wait a request that found no device was given, for the error text.
     public var configuredDeviceWait: Duration { deviceWait }
 
+    /// How long a request waits for a device that left only MOMENTS ago — four times `deviceWait`
+    /// (a minute in the server binary, zero in every test). The drawing agents' note D7: the Mac
+    /// app left in the middle of drawing runs and came back after 25 to 60 s (its reconnect
+    /// backoff), so a 15 s wait failed calls that a little more patience would have served.
+    /// Used (1) when a request finds no device and the last one left less than this long ago,
+    /// and (2) when the device a request was sent to disconnects before answering and no other
+    /// device can take the op: it is sent again, once, to the device that comes back — the
+    /// reply already says that nothing was written, so sending it again cannot apply it twice.
+    public var reconnectWait: Duration { deviceWait * 4 }
+
+    /// The wait for a device that a request finding none gets now: `reconnectWait` while the last
+    /// device left within it, else `deviceWait`.
+    public var currentDeviceWait: Duration {
+        guard let left = lastDeviceLeftAt, ContinuousClock.now - left < reconnectWait else { return deviceWait }
+        return reconnectWait
+    }
+
     /// A length of time as the error text says it: seconds while it is short, then minutes, hours.
     public nonisolated static func worded(_ duration: Duration) -> String {
         let seconds = duration.components.seconds
@@ -787,8 +804,9 @@ public actor DeviceCommandBroker {
     ) async throws -> StrokeOpReply {
         // No device connected at all: wait a little for one (`deviceWait`).
         if deviceId == nil, deviceWait > .zero, connections.isEmpty {
-            let deadline = ContinuousClock.now.advanced(by: deviceWait)
-            ServerLog.verbose("[DeviceCommandBroker] \(capability) on '\(docId)': no device connected; waiting up to \(deviceWait) for one")
+            let wait = currentDeviceWait
+            let deadline = ContinuousClock.now.advanced(by: wait)
+            ServerLog.verbose("[DeviceCommandBroker] \(capability) on '\(docId)': no device connected; waiting up to \(wait) for one")
             while connections.isEmpty, ContinuousClock.now < deadline {
                 await waitForARegistration(until: deadline)
             }
@@ -908,7 +926,18 @@ public actor DeviceCommandBroker {
             // while one device is updated and another is not, the older one may be the one that
             // spoke last, and it refuses a newer document before the op touches anything — with
             // the updated device connected and able the whole time.
-            guard let next = pick(excluding: [first.id]) else {
+            var next = pick(excluding: [first.id])
+            if next == nil, error == .deviceDisconnected, deviceWait > .zero {
+                // The only device went away mid-op (D7): wait for it — or any capable one — to
+                // come back, and send the op again there.
+                let deadline = ContinuousClock.now.advanced(by: reconnectWait)
+                ServerLog.verbose("[DeviceCommandBroker] \(capability) on '\(docId)': the device left before answering; waiting up to \(reconnectWait) for one to come back")
+                while next == nil, ContinuousClock.now < deadline {
+                    await waitForARegistration(until: deadline)
+                    next = pick(excluding: [first.id])
+                }
+            }
+            guard let next else {
                 throw error
             }
             ServerLog.verbose("[DeviceCommandBroker] \(capability) on '\(docId)' failed (\(error)); retrying once on another device")
