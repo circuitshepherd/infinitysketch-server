@@ -258,6 +258,31 @@ public actor DeviceCommandBroker {
 
     @TaskLocal public static var servedBy: ServedBy?
 
+    /// A batch whose working document a device keeps decoded between its ops (the drawing agents'
+    /// note S12; the app's `AgentBatchSession`). Set by `batch` around each op that can run in it:
+    /// the request then names the session in its spec, goes only to a device that offers
+    /// `batchSessions` — and, from the second op on, only to the device that holds the session,
+    /// since the token that stands for the document means nothing anywhere else.
+    public final class BatchSessionPin: @unchecked Sendable {
+        public let id: String
+        /// The device holding the session, from the first op it answered.
+        public var deviceId: String?
+        public init(id: String) { self.id = id }
+    }
+    @TaskLocal public static var batchSession: BatchSessionPin?
+
+    /// The spec with `batchSession` added.
+    static func specNamingSession(_ spec: Data, _ id: String) -> Data {
+        guard var object = (try? JSONSerialization.jsonObject(with: spec)) as? [String: Any] else { return spec }
+        object["batchSession"] = id
+        return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? spec
+    }
+
+    /// Whether any connected device offers `capability` (`batch` asks for `batchSessions`).
+    public func anyDeviceOffers(_ capability: String) -> Bool {
+        connections.contains { $0.capabilities.contains(capability) }
+    }
+
     /// The kind a connection said in its hello (`kind:mac`), nil for an app that does not say.
     private static func kind(of connection: Connection) -> String? {
         connection.capabilities.first { $0.hasPrefix(kindPrefix) }.map { String($0.dropFirst(kindPrefix.count)) }
@@ -582,6 +607,30 @@ public actor DeviceCommandBroker {
         docId: String, docBytes: Data, spec: Data, capability: String = "authorStrokes",
         specParts: [OpSpecBundleWire.Field: Data] = [:], takesDocumentLock: Bool = true
     ) async throws -> StrokeOpReply {
+        // Inside a batch session: name it, ask a device that keeps sessions, and once one holds
+        // it, that device only (`BatchSessionPin`). No blob omission: the bytes may be a token.
+        if let pin = Self.batchSession {
+            return try await performRequest(
+                docId: docId, capability: capability + "+batchSessions", timeout: strokeOpTimeout,
+                deviceId: pin.deviceId, sentBytes: docBytes, takesDocumentLock: takesDocumentLock
+            ) { broker, connection, requestId in
+                pin.deviceId = connection.deviceId   // the device that holds the session from now on
+                var payload: (bytes: Data, kind: String?) = (docBytes, nil)
+                var parts = specParts
+                var inlineSpec = Self.specNamingSession(spec, pin.id)
+                if inlineSpec.count > OpSpecBundleWire.inlineSpecLimit {
+                    parts[.spec] = inlineSpec
+                    inlineSpec = Data("{}".utf8)
+                }
+                if !parts.isEmpty {
+                    payload = (OpSpecBundle(primary: payload.bytes, primaryKind: nil, parts: parts).encoded(), OpSpecBundleWire.kind)
+                }
+                connection.send(.strokeOpRequest(requestId: requestId, docId: docId,
+                                                 payload: .inline(payload.bytes), spec: inlineSpec,
+                                                 payloadKind: payload.kind,
+                                                 notAfter: Self.deadline(after: broker.strokeOpTimeout)))
+            }
+        }
         do {
             return try await sendStrokeOp(docId: docId, docBytes: docBytes, spec: spec,
                                           capability: capability, specParts: specParts,

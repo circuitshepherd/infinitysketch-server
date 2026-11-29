@@ -4485,7 +4485,7 @@ public actor MCPAdapter {
             var clause = "no device is connected to this server"
             if let gone = await broker.lastDeviceLeftAgo {
                 let kind = await broker.lastDeviceLeftKind
-                clause += ": the last one" + (kind.map { ", a \($0)," } ?? "")
+                clause += ": the last one" + (kind.map { ", \(Self.deviceKindWithArticle($0))," } ?? "")
                     + " disconnected \(DeviceCommandBroker.worded(gone)) ago"
                     + (waited > .zero ? ", and none came back in the \(DeviceCommandBroker.worded(waited)) this call waited" : "")
                     + Self.reconnectAdvice(forKind: kind)
@@ -4765,7 +4765,9 @@ public actor MCPAdapter {
             // A said `inlineMath` is written by the server on the device's bytes (B2); an omitted
             // one is the device's: it gives a new text the document's default itself.
             var fullDoc = out.bytes
-            if let inlineMath {
+            // In a batch session the device wrote it already (a device that keeps sessions knows
+            // `inlineMath`), and these bytes are a token the server cannot read.
+            if let inlineMath, !Self.isBatchSessionToken(out.bytes) {
                 guard let newId else { return Self.errorResult("deviceFailed: the reply names no text id") }
                 do {
                     fullDoc = try DocJSON.setInlineMath(in: out.bytes, textId: newId, to: inlineMath)
@@ -5983,13 +5985,23 @@ public actor MCPAdapter {
     /// What a person can do to bring back the device that left, by its kind (D7: the advice about
     /// a locked screen was given in every failure, and the only device was a Mac with its screen
     /// on). nil (an app that does not say its kind) keeps the general advice.
+    /// "a Mac", "an iPad", "an iPhone" — a kind word as a person reads it.
+    static func deviceKindWithArticle(_ kind: String) -> String {
+        switch kind {
+        case "mac": return "a Mac"
+        case "ipad": return "an iPad"
+        case "iphone": return "an iPhone"
+        default: return "a \(kind)"
+        }
+    }
+
     static func reconnectAdvice(forKind kind: String?) -> String {
         switch kind {
         case "mac":
             return ". A Mac app reconnects by itself within seconds; if it does not, check that it "
                 + "is running with the mirror enabled, and call again"
         case "ipad", "iphone":
-            return ". A \(kind!) disconnects when its screen locks; unlock it with the app in front "
+            return ". \(Self.deviceKindWithArticle(kind!).prefix(1).uppercased() + Self.deviceKindWithArticle(kind!).dropFirst()) disconnects when its screen locks; unlock it with the app in front "
                 + "(mirror enabled) and call again"
         default:
             return ". A phone or tablet disconnects when its screen locks; unlock it with the app "
@@ -7067,6 +7079,20 @@ public actor MCPAdapter {
                 }
                 let context = BatchContext(docId: docId, bytes: original)
                 var replies: [(text: String, pending: ((Int) -> String)?)] = []
+                // S12: a device that keeps the working document decoded between ops — then those
+                // ops pass a token instead of the document (`DeviceCommandBroker.BatchSessionPin`).
+                let pin: DeviceCommandBroker.BatchSessionPin? =
+                    await broker.anyDeviceOffers("batchSessions") ? .init(id: UUID().uuidString) : nil
+                // A batch that stops with the document still kept on the device lets it go.
+                defer {
+                    if let pin, Self.isBatchSessionToken(context.bytes) {
+                        let broker = self.broker
+                        Task { _ = try? await DeviceCommandBroker.$batchSession.withValue(pin) {
+                            try await broker.requestStrokeOp(docId: docId, docBytes: Data(),
+                                                             spec: Data(#"{"op":"endBatch"}"#.utf8))
+                        } }
+                    }
+                }
                 for (index, op) in ops.enumerated() {
                     // The caller gave up (its timeout, a cancel): stop here. A device op does not
                     // notice a cancel by itself, and a batch that ran on and wrote would be drawn
@@ -7082,15 +7108,31 @@ public actor MCPAdapter {
                     }
                     let (resolved, unresolved, refusal) = await resolvingDocRefs(withResults)
                     if let refusal { return Self.batchFailure(index, op.tool, refusal) }
+                    let inSession = pin != nil && Self.runsInBatchSession(op.tool, resolved ?? [:])
+                    if !inSession, let pin, Self.isBatchSessionToken(context.bytes) {
+                        // This op reads the document's bytes itself: the device encodes them now.
+                        switch await materializedBatchBytes(docId: docId, token: context.bytes, pin: pin) {
+                        case .success(let real): context.bytes = real
+                        case .failure(let failure): return Self.batchFailure(index, op.tool, failure.result)
+                        }
+                    }
                     context.pendingReply = nil
                     let result = try await Self.$activeBatch.withValue(context) {
-                        try await dispatchCallTool(name: op.tool, arguments: resolved, unresolvedKeys: unresolved)
+                        try await DeviceCommandBroker.$batchSession.withValue(inSession ? pin : nil) {
+                            try await dispatchCallTool(name: op.tool, arguments: resolved, unresolvedKeys: unresolved)
+                        }
                     }
                     if result.isError == true {
                         let explained = await enrichedError(result, tool: op.tool, arguments: resolved)
                         return Self.batchFailure(index, op.tool, explained)
                     }
                     replies.append((Self.text(of: result), context.pendingReply))
+                }
+                if let pin, Self.isBatchSessionToken(context.bytes) {
+                    switch await materializedBatchBytes(docId: docId, token: context.bytes, pin: pin) {
+                    case .success(let real): context.bytes = real
+                    case .failure(let failure): return Self.errorResult("batchFailed: \(Self.text(of: failure.result)) — the batch wrote NOTHING")
+                    }
                 }
 
                 func reply(seq: Int?) -> CallTool.Result {
@@ -7179,6 +7221,47 @@ public actor MCPAdapter {
     }
 
     /// A batch that stopped at op `index`: which op, its own reason, and that nothing was written.
+    // MARK: - batch sessions (S12)
+
+    /// The tools whose handlers only hand the document to a device and take back what it made —
+    /// never reading the bytes themselves — and so can run on a session's token. Every other tool
+    /// gets the real bytes first (`materializedBatchBytes`).
+    static let batchSessionTools: Set<String> = [
+        "add_arrow", "add_shape", "reshape_arrow", "restyle_arrows", "add_formula", "edit_formula",
+        "transform_elements", "tag_elements", "find_elements", "list_arrows", "list_texts",
+        "list_formulas", "copy_elements",
+    ]
+
+    static func runsInBatchSession(_ tool: String, _ arguments: [String: Value]) -> Bool {
+        // add_text only on its device path (a plain call is written by the server itself).
+        if tool == "add_text" { return hasStyleArgs(arguments) || arguments["dryRun"]?.boolValue == true }
+        return batchSessionTools.contains(tool)
+    }
+
+    /// The app's `AgentBatchSession.tokenPrefix`: bytes that stand for a document kept on a device.
+    static let batchSessionTokenPrefix = Data("InfinitySketchBatchSession:".utf8)
+    static func isBatchSessionToken(_ bytes: Data) -> Bool { bytes.starts(with: batchSessionTokenPrefix) }
+
+    /// The real bytes of the document a session keeps, encoded once by the device that keeps it.
+    private func materializedBatchBytes(docId: String, token: Data,
+                                        pin: DeviceCommandBroker.BatchSessionPin) async -> Result<Data, BatchSessionFailure> {
+        do {
+            let out = try await DeviceCommandBroker.$batchSession.withValue(pin) {
+                try await broker.requestStrokeOp(docId: docId, docBytes: token, spec: Data(#"{"op":"materializeBatch"}"#.utf8))
+            }
+            guard !Self.isBatchSessionToken(out.bytes), !out.bytes.isEmpty else {
+                return .failure(.init(result: Self.errorResult("deviceFailed: the device did not hand back the document")))
+            }
+            return .success(out.bytes)
+        } catch let error as DeviceCommandBroker.DeviceCommandError {
+            return .failure(.init(result: Self.strokeOpErrorResult(error)))
+        } catch {
+            return .failure(.init(result: Self.errorResult("deviceFailed: \(error)")))
+        }
+    }
+
+    struct BatchSessionFailure: Error { let result: CallTool.Result }
+
     private static func batchFailure(_ index: Int, _ tool: String, _ result: CallTool.Result) -> CallTool.Result {
         errorResult("batchFailed: ops[\(index)] (\(tool)) — \(text(of: result)) — the batch wrote NOTHING")
     }

@@ -109,8 +109,7 @@ import MCP
 
     @Test func theAdviceFollowsTheKindOfDevice() {
         #expect(!MCPAdapter.reconnectAdvice(forKind: "mac").contains("screen locks"))
-        #expect(MCPAdapter.reconnectAdvice(forKind: "ipad").contains("A ipad disconnects when its screen locks")
-                || MCPAdapter.reconnectAdvice(forKind: "ipad").contains("screen locks"))
+        #expect(MCPAdapter.reconnectAdvice(forKind: "ipad").contains("An iPad disconnects when its screen locks"))
         #expect(MCPAdapter.reconnectAdvice(forKind: nil).contains("A phone or tablet"))
     }
 }
@@ -284,6 +283,44 @@ extension MCPAdapterTests {
         }
     }
 
+    /// S12: a device that keeps batch sessions is told the session in each op of a batch (and is
+    /// asked for the real bytes when the result is a token); one that does not is asked as before.
+    @Test func aBatchNamesItsSessionOnlyToADeviceThatKeepsThem() async throws {
+        let (server, port, task) = try await startServer()
+        defer { task.cancel() }
+        let client = try await connectedClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let ops: Value = .array([
+            ["tool": "add_formula", "arguments": ["latex": "x", "canvasX": 40, "canvasY": 71]],
+            ["tool": "add_formula", "arguments": ["latex": "y", "canvasX": 40, "canvasY": 91]],
+        ])
+        let old = try await FakeStrokeOpDevice(port: port, autoReply: .bytesWithMeta(bytes: Self.reply, meta: Self.formulaMeta),
+                                               capabilities: ["formulas"])
+        _ = try await client.callTool(name: "batch", arguments: ["docId": "d", "ops": ops])
+        for request in await old.receivedRequests {
+            let spec = try #require(try JSONSerialization.jsonObject(with: request.spec) as? [String: Any])
+            #expect(spec["batchSession"] == nil)
+        }
+        await old.close()
+        // A state, not a time: the server has noticed the close when no device is listed.
+        for _ in 0..<100 {
+            let (listed, _) = try await client.callTool(name: "list_open_docs", arguments: [:])
+            if text(listed).contains("\"count\":0") { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let keeper = try await FakeStrokeOpDevice(port: port, autoReply: .bytesWithMeta(bytes: Self.reply, meta: Self.formulaMeta),
+                                                  capabilities: ["formulas", "batchSessions"])
+        defer { Task { await keeper.close() } }
+        let (content, isError) = try await client.callTool(name: "batch", arguments: ["docId": "d", "ops": ops])
+        #expect(isError != true, "\(text(content))")
+        let sessions = try await keeper.receivedRequests.map { request -> String? in
+            (try JSONSerialization.jsonObject(with: request.spec) as? [String: Any])?["batchSession"] as? String
+        }
+        #expect(sessions.count == 2 && sessions.allSatisfy { $0 != nil } && Set(sessions).count == 1, "\(sessions)")
+        await server.stop()
+    }
+
     /// D7: the refusal names the kind of the device that left, and gives a Mac no advice about
     /// a locked screen.
     @Test func noDeviceAvailableNamesTheKindThatLeft() async throws {
@@ -302,7 +339,7 @@ extension MCPAdapterTests {
             if reply.contains("disconnected") { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(reply.contains("the last one, a mac, disconnected"), "\(reply)")
+        #expect(reply.contains("the last one, a Mac, disconnected"), "\(reply)")
         #expect(!reply.contains("screen locks"), "\(reply)")
         await server.stop()
     }
