@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import Crypto
 import InfSketchWire
 
 // MARK: - MCPAdapter (Task 6, mcp_endpoint branch)
@@ -161,6 +162,21 @@ public actor MCPAdapter {
         sessions.removeAll()
     }
 
+    /// The version `initialize` names: the release number and, as SemVer build metadata, a
+    /// fingerprint of the tool surface — `1.5.0+tools.3fa9c1e2` (the drawing agents' note B9: a
+    /// build that had four more tools still said 1.5.0, so a client could not tell which tools it
+    /// had, nor a note which build fixed an entry). The fingerprint is the first 8 hex digits of
+    /// the SHA-256 of the tool definitions as listed (names, descriptions, schemas): it changes
+    /// with every change a client can see, and with nothing else.
+    public static let advertisedVersion: String = "\(ServerInfo.version)+tools.\(toolSurfaceFingerprint)"
+
+    static var toolSurfaceFingerprint: String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(toolDefinitions)) ?? Data()
+        return SHA256.hash(data: data).prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
     // MARK: - Per-session MCP.Server factory
 
     /// Builds a fresh `MCP.Server` with every resource handler registered.
@@ -170,7 +186,7 @@ public actor MCPAdapter {
     public func makeServer() async -> MCP.Server {
         let server = MCP.Server(
             name: "infsketch",
-            version: ServerInfo.version,
+            version: Self.advertisedVersion,
             capabilities: .init(
                 resources: .init(subscribe: true, listChanged: nil),
                 tools: .init(listChanged: nil))
@@ -1142,6 +1158,7 @@ public actor MCPAdapter {
                         "type": "number",
                         "description": "Degrees about the anchor; positive = clockwise on screen.",
                     ]),
+                    "positionsOnly": .object(["type": "boolean", "description": "true: each element is MOVED so that the centre of its box goes where scale / rotate / canvasTranslate take it, and keeps its own size, shape and turn — labels, dots and rings that follow a chart made narrower. To scale some elements (the curves) and only move the others, make two calls with the SAME canvasAnchor (in one batch): the default anchor is the middle of the elements a call names."]),
                     "canvasAnchor": .object([
                         "type": "array", "items": .object(["type": "number"]),
                         "description": "[x, y]. Defaults to the centre of the whole set's bounding box.",
@@ -2137,6 +2154,8 @@ public actor MCPAdapter {
                         "items": .object(["type": "array", "items": .object(["type": "number"])]),
                     ]),
                     "nodes": MCPAdapter.arrowNodesProperty,
+                    "startInset": MCPAdapter.arrowInsetProperty(end: "start"),
+                    "endInset": MCPAdapter.arrowInsetProperty(end: "end"),
                     "startHead": .object(["type": "string", "enum": .array(["roundEnd", "flatEnd", "openChevron", "openChevronRoundTip", "openChevronRoundWings", "openChevronRound", "filledTriangle", "filledTriangleRoundTip", "filledTriangleRoundWings", "filledTriangleRound"].map(Value.string)),
                                           "description": "The shape at the start."]),
                     "endHead": .object(["type": "string", "enum": .array(["roundEnd", "flatEnd", "openChevron", "openChevronRoundTip", "openChevronRoundWings", "openChevronRound", "filledTriangle", "filledTriangleRoundTip", "filledTriangleRoundWings", "filledTriangleRound"].map(Value.string)),
@@ -2286,6 +2305,8 @@ public actor MCPAdapter {
                         "items": .object(["type": "array", "items": .object(["type": "number"])]),
                     ]),
                     "nodes": MCPAdapter.arrowNodesProperty,
+                    "startInset": MCPAdapter.arrowInsetProperty(end: "start"),
+                    "endInset": MCPAdapter.arrowInsetProperty(end: "end"),
                     "closed": closedPathProperty,
                     "filled": filledPathProperty,
                 ]),
@@ -5963,6 +5984,11 @@ public actor MCPAdapter {
         }
     }
 
+    /// `startInset` / `endInset` on add_arrow and reshape_arrow (S20).
+    static func arrowInsetProperty(end: String) -> Value {
+        .object(["type": "number", "description": "Pull the \(end) back along the line by this many canvas points (0–10000): the \(end) point moves to the point of the drawn line that far from it, so a line drawn between two centres stops short of a dot or a cross there. It must stay inside the \(end)'s own piece of the line. Not for a closed path."])
+    }
+
     /// `dryRun` on add_text / add_formula (S16).
     static func dryRunProperty(of kind: String) -> Value {
         .object(["type": "boolean", "description": "true: measure the \(kind) as this call would place it — the reply has its canvasBounds and canvasBaseline and dryRun: true — and write NOTHING. Needs a device."])
@@ -6029,7 +6055,7 @@ public actor MCPAdapter {
                 return Self.errorResult("unknownDoc")
             }
             var envelope: [String: Value] = ["op": .string(op)]
-            let keys = op == "reshapeArrow" ? ["arrowId", "canvasPoints", "nodes", "closed", "filled"]
+            let keys = op == "reshapeArrow" ? ["arrowId", "canvasPoints", "nodes", "closed", "filled", "startInset", "endInset"]
                 : op == "addShape"
                 ? ["shape", "canvasRect", "canvasX", "canvasY", "radius", "diameter", "canvasPoints", "filled",
                    "drawnWidth", "dashPattern", "color", "colorAppearance", "layer", "preset", "keepsWidth", "opacity",
@@ -6040,7 +6066,7 @@ public actor MCPAdapter {
                    "headLength", "headAngle", "endHeadLength", "endHeadAngle", "headsLinked",
                    "dashPattern", "color", "colorAppearance", "layer", "preset", "keepsWidth", "opacity",
                    "dashAlignment", "dashCorners", "dashAnchor", "dashEndsOn", "dashOffset", "cornerJoin", "cornerMiterLimit", "tags",
-                   "styleBase", "closed", "filled", "fillColor", "fillOpacity"]
+                   "styleBase", "closed", "filled", "fillColor", "fillOpacity", "startInset", "endInset"]
                 : ["ids", "startHead", "endHead", "startAnchor", "endAnchor", "drawnWidth",
                    "headLength", "headAngle", "endHeadLength", "endHeadAngle", "headsLinked",
                    "dashPattern", "color", "colorAppearance", "opacity", "preset", "keepsWidth",
@@ -6065,7 +6091,9 @@ public actor MCPAdapter {
                                                        capability: (tagged ? "arrows+arrowTags" : "arrows")
                                                            + (envelope["styleBase"] == nil ? "" : "+styleBase")
                                                            + (closes ? "+closedPaths" : "")
-                                                           + (Self.namesAFill(envelope) ? "+fillColor" : ""))
+                                                           + (Self.namesAFill(envelope) ? "+fillColor" : "")
+                                                           // An app without it would draw the ends on the points.
+                                                           + (envelope["startInset"] != nil || envelope["endInset"] != nil ? "+arrowInsets" : ""))
             } catch let error as DeviceCommandBroker.DeviceCommandError {
                 return Self.strokeOpErrorResult(error)
             } catch {
@@ -9014,7 +9042,7 @@ public actor MCPAdapter {
                 return Self.errorResult("unknownDoc")
             }
             var envelope: [String: Value] = ["op": .string("transformElements")]
-            for key in ["strokeIds", "textIds", "imageIds", "arrowIds", "formulaIds", "canvasTranslate", "scale", "rotate", "canvasAnchor"] {
+            for key in ["strokeIds", "textIds", "imageIds", "arrowIds", "formulaIds", "canvasTranslate", "scale", "rotate", "canvasAnchor", "positionsOnly"] {
                 if let value = arguments?[key], !value.isNull { envelope[key] = value }
             }
             // Names arrows only with a NON-EMPTY list: `arrowIds: []` must not exclude an older
@@ -9036,7 +9064,9 @@ public actor MCPAdapter {
                 out = try await broker.requestStrokeOp(docId: docId, docBytes: bytes, spec: spec,
                                                        capability: Self.joiningFormulas(
                                                            namesArrows ? "transformElements+arrows" : "transformElements",
-                                                           if: namesFormulas))
+                                                           if: namesFormulas)
+                                                           // An app without it would scale every element (S18).
+                                                           + (envelope["positionsOnly"]?.boolValue == true ? "+positionsOnly" : ""))
             } catch let error as DeviceCommandBroker.DeviceCommandError {
                 return Self.strokeOpErrorResult(error)
             } catch {

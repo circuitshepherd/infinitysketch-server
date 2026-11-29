@@ -52,7 +52,8 @@ private func startServer() async throws -> (InfSketchServer, UInt16, Task<Void, 
         // (request + InitializedNotification) itself and returns the result.
         let initResult = try await client.connect(transport: transport)
         #expect(initResult.serverInfo.name == "infsketch")
-        #expect(initResult.serverInfo.version == ServerInfo.version)
+        #expect(initResult.serverInfo.version == MCPAdapter.advertisedVersion)
+        #expect(initResult.serverInfo.version.hasPrefix(ServerInfo.version + "+tools."), "B9: the tool surface is in the version")
         #expect(initResult.capabilities.resources?.subscribe == true)
 
         let (resources, _) = try await client.listResources()
