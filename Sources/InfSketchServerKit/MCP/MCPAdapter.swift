@@ -2874,6 +2874,8 @@ public actor MCPAdapter {
                         // comment on strokeItemSchema above.
                         "items": strokeItemSchema,
                     ]),
+                    "fitTags": .object(["type": "array", "items": .object(["type": "string"]),
+                                        "description": "Fit the picture to the elements carrying ANY of these tags (plus padding) instead of to everything — so a stray pen dot far from the sheet does not set its size. Everything inside the area is still drawn. Ignored when canvasRect is given."]),
                     "canvasRect": .object([
                         "type": "array",
                         "description": """
@@ -3013,6 +3015,8 @@ public actor MCPAdapter {
                         "type": "string", "enum": .array(["png", "pdf"].map(Value.string)),
                         "description": "\"png\" (default): a picture. \"pdf\": one page with texts, arrows, shapes and formulas as vectors and the strokes as a picture.",
                     ]),
+                    "fitTags": .object(["type": "array", "items": .object(["type": "string"]),
+                                        "description": "Fit the picture to the elements carrying ANY of these tags (plus padding) instead of to everything — so a stray pen dot far from the sheet does not set its size. Everything inside the area is still drawn. Ignored when canvasRect is given."]),
                     "canvasRect": .object([
                         "type": "array", "items": .object(["type": "number"]), "minItems": 4, "maxItems": 4,
                         "description": "[x, y, width, height] in canvas points: exactly this part. Omitted: everything in the document, with `padding` round it.",
@@ -7348,6 +7352,8 @@ public actor MCPAdapter {
                                                            if: wantsFormulas) + (namesStyleBase ? "+styleBase" : "")
                                                            + (closesAPath ? "+closedPaths" : "")
                                                            + (namesAFill ? "+fillColor" : "")
+                                                           // An app without it would fit everything (D6).
+                                                           + (arguments?["fitTags"] != nil ? "+fitTags" : "")
                                                            // An app without it would ignore `forFile` and
                                                            // hand back an image a quarter the size.
                                                            + (export ? "+exportRender" : "")
@@ -7486,7 +7492,7 @@ public actor MCPAdapter {
 
     private static let renderSpecParameterNames = [
         "include", "strokeIds", "strokes", "canvasRect", "padding", "background", "axes", "maxPixels",
-        "scale", "appearance", "colorAppearance", "arrowIds", "arrows", "restyle", "formulaIds",
+        "scale", "appearance", "colorAppearance", "arrowIds", "arrows", "restyle", "formulaIds", "fitTags",
     ]
 
     // MARK: - Stroke-editing tools (spec 2026-07-14):
