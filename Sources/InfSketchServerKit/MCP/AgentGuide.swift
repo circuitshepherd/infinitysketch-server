@@ -177,7 +177,8 @@ enum AgentGuide {
     points and a light-canonical `color`. Two `canvasPoints` make a straight arrow, more make \
     sharp corners (an L or Z connector); `nodes` instead give each point a type — `corner` \
     or `smooth` (the curve passes through it smoothly, an S-curve from a few points; Edit arc \
-    writes these). Place \
+    writes these). An arrow takes at most 4000 points or nodes: thin a plotted curve first, \
+    keeping its turning points. Place \
     one with `add_arrow`, read them with `list_arrows` (`nodes`, and `canvasBounds` of the curve \
     as drawn), change one's shape with `reshape_arrow` (same id, style and order — read the \
     nodes, edit, send back), restyle with `restyle_arrows`, delete with `remove_arrow` \

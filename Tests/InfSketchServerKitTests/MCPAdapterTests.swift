@@ -1258,9 +1258,10 @@ actor FakeStrokeOpDevice {
         await server.stop()
     }
 
-    /// The device path (a styled call): the envelope does NOT carry `inlineMath` — the server sets
-    /// the key on the bytes the device returned, on the text the reply's `meta` names (B2: one
-    /// writer, so the two paths cannot disagree).
+    /// The device path (a styled call): the envelope carries a said `inlineMath` (B7, so the device
+    /// lays out the box the text is shown with), and the server still sets the key on the bytes the
+    /// device returned, on the text the reply's `meta` names — an app that ignores the key answers
+    /// bytes without it, as this fake does (B2: one writer, so the two paths cannot disagree).
     @Test func styledAddTextWithInlineMathSetsTheKeyOnTheDevicesBytes() async throws {
         let (server, port, task) = try await startServer()  // seeds doc "d"
         defer { task.cancel() }
@@ -1285,7 +1286,7 @@ actor FakeStrokeOpDevice {
         #expect(isError != true, "\(toolResultText(content))")
         let received = try #require(await device.receivedRequests.first)
         let spec = try #require(JSONSerialization.jsonObject(with: received.spec) as? [String: Any])
-        #expect(spec["inlineMath"] == nil, "the device never sees inlineMath")
+        #expect(spec["inlineMath"] as? Bool == true, "the device is told, so it can measure the shown box")
         #expect(Self.storedInlineMath(try await rawDocument(client, "d"), textId) == true)
 
         // edit_text on the device path: the fake device answers bytes WITHOUT the key, so only the
@@ -1296,9 +1297,39 @@ actor FakeStrokeOpDevice {
         #expect(editIsError != true, "\(toolResultText(editContent))")
         let editRequest = try #require(await device.receivedRequests.last)
         let editSpec = try #require(JSONSerialization.jsonObject(with: editRequest.spec) as? [String: Any])
-        #expect(editSpec["inlineMath"] == nil)
+        #expect(editSpec["inlineMath"] as? Bool == true)
         #expect(Self.storedInlineMath(try await rawDocument(client, "d"), textId) == true)
 
+        await server.stop()
+    }
+
+    /// B7: a device that applied the said `inlineMath` itself returns bytes the server leaves as they
+    /// are, so the box it measured is in the reply — it was dropped for every call without `placeBy`.
+    @Test func styledAddTextWithInlineMathReportsTheBoxTheDeviceMeasured() async throws {
+        let (server, port, task) = try await startServer()  // seeds doc "d"
+        defer { task.cancel() }
+        let client = try await connectedClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let textId = "AAAAAAAA-0000-0000-0000-0000000000F2"
+        let reply = Data(#"""
+        {"formatVersion": 7, "darkColorScheme": false, "placedObjects": [
+          {"kind": "text", "layer": "front", "id": "AAAAAAAA-0000-0000-0000-0000000000F2",
+           "text": ["no math here", {}], "rect": [[0, 0], [20, 20]], "inlineMath": true,
+           "transform": {"a": 1, "b": 0, "c": 0, "d": 1, "tx": 0, "ty": 0},
+           "opacity": 1, "pinned": false, "wordWrapEnabled": false, "colorSchemeIsDark": false}]}
+        """#.utf8)
+        let meta = Data(#"{"id": "\#(textId)", "canvasBounds": "20500.0, 21430.0, 104.5, 21.0"}"#.utf8)
+        let device = try await FakeStrokeOpDevice(
+            port: port, autoReply: .bytesWithMeta(bytes: reply, meta: meta), capabilities: ["authorText"])
+        defer { Task { await device.close() } }
+
+        let (content, isError) = try await client.callTool(
+            name: "add_text",
+            arguments: ["docId": "d", "text": "no math here", "canvasX": 20500, "canvasY": 21430,
+                        "fontSize": 17, "inlineMath": true, "tags": ["t"]])
+        #expect(isError != true, "\(toolResultText(content))")
+        #expect(toolResultText(content).contains("canvasBounds: [20500.0, 21430.0, 104.5, 21.0]"),
+                "\(toolResultText(content))")
         await server.stop()
     }
 
@@ -1939,8 +1970,8 @@ actor FakeStrokeOpDevice {
         #expect((addSpec["placeBy"] as? [String: String]) == ["row": "top", "column": "center"])
         #expect(addSpec["inlineMath"] == nil, "not said, not sent")
 
-        // A said `inlineMath` goes to the device BESIDE `placeBy`, so that it places the box the
-        // text will be shown with; without `placeBy` it is the server's alone, as before.
+        // A said `inlineMath` goes to the device, with or without `placeBy`, so that it places and
+        // measures the box the text will be shown with (B7).
         _ = try await client.callTool(
             name: "add_text",
             arguments: ["docId": "d", "text": "$x$", "canvasX": 10, "canvasY": 20, "inlineMath": true,
@@ -1953,7 +1984,7 @@ actor FakeStrokeOpDevice {
             arguments: ["docId": "d", "text": "$x$", "canvasX": 10, "canvasY": 20, "inlineMath": true, "color": "#FF0000"])
         let styledRequest = try #require(await device.receivedRequests.last)
         let styledSpec = try #require(JSONSerialization.jsonObject(with: styledRequest.spec) as? [String: Any])
-        #expect(styledSpec["inlineMath"] == nil)
+        #expect(styledSpec["inlineMath"] as? Bool == true)
 
         let (edited, editedError) = try await client.callTool(
             name: "edit_text",

@@ -250,6 +250,8 @@ actor DocumentSession {
         self.bufferLimit = bufferLimit
         self.bytes = bytes
         self.versionWork = versionWork
+        // Where the document's count stopped, so that `seq` only grows (B6).
+        self.seq = store.revision(of: docId) ?? 0
     }
 
     /// Loads the document from the store (the pre-existing path).
@@ -688,6 +690,7 @@ actor DocumentSession {
         saveEnded = ContinuousClock.now
         bytes = newBytes
         seq += 1
+        store.recordRevision(seq, for: docId)
         let newDigest = rebuiltHash ?? Data(SHA256.hash(data: newBytes))
         // Kept BEFORE anyone hears of the write: the echo is the pusher's ack and the broadcast a
         // peer's delivery, and either may be answered at once with a `baseSaved` naming this

@@ -290,6 +290,10 @@ public actor DeviceCommandBroker {
     private var deviceWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     /// When the last connected device left; nil while one is connected, and before the first.
     private var lastDeviceLeftAt: ContinuousClock.Instant?
+    /// The kind (`mac`, `ipad`, `iphone`) the last device to leave said in its hello; nil for an
+    /// app that does not say. For the `noDeviceAvailable` text: a Mac does not lock its screen
+    /// the way a tablet does, and the advice must not send the person to one (D7).
+    public private(set) var lastDeviceLeftKind: String?
 
     /// Requests waiting for a device right now.
     public var requestsWaitingForADevice: Int { deviceWaiters.count }
@@ -507,8 +511,12 @@ public actor DeviceCommandBroker {
     /// requests immediately with .deviceDisconnected.
     public func unregister(connectionId: UUID) {
         let hadDevices = !connections.isEmpty
+        let leaving = connections.first { $0.id == connectionId }
         connections.removeAll { $0.id == connectionId }
-        if hadDevices, connections.isEmpty { lastDeviceLeftAt = .now }
+        if hadDevices, connections.isEmpty {
+            lastDeviceLeftAt = .now
+            lastDeviceLeftKind = leaving.flatMap(Self.kind(of:))
+        }
         lastSentDocs[connectionId] = nil
         let affected = pending.filter { $0.value.connectionId == connectionId }.map(\.key)
         for requestId in affected {
