@@ -2156,6 +2156,7 @@ public actor MCPAdapter {
                     "nodes": MCPAdapter.arrowNodesProperty,
                     "startInset": MCPAdapter.arrowInsetProperty(end: "start"),
                     "endInset": MCPAdapter.arrowInsetProperty(end: "end"),
+                    "cornerRadius": MCPAdapter.arrowCornerRadiusProperty,
                     "startHead": .object(["type": "string", "enum": .array(["roundEnd", "flatEnd", "openChevron", "openChevronRoundTip", "openChevronRoundWings", "openChevronRound", "filledTriangle", "filledTriangleRoundTip", "filledTriangleRoundWings", "filledTriangleRound"].map(Value.string)),
                                           "description": "The shape at the start."]),
                     "endHead": .object(["type": "string", "enum": .array(["roundEnd", "flatEnd", "openChevron", "openChevronRoundTip", "openChevronRoundWings", "openChevronRound", "filledTriangle", "filledTriangleRoundTip", "filledTriangleRoundWings", "filledTriangleRound"].map(Value.string)),
@@ -2209,8 +2210,8 @@ public actor MCPAdapter {
             name: "add_shape",
             description: """
                 Places a closed shape as ONE object: a `rectangle` (`canvasRect`, and \
-                `cornerRadius` for rounded corners: each a quarter circle of smooth points between \
-                two corner points where it meets the straight sides) or an `ellipse` (`canvasRect`), a \
+                `cornerRadius` for rounded corners, stored on the shape) or an `ellipse` \
+                (`canvasRect`), a \
                 `circle` (`canvasX`, `canvasY`, `radius`), a `polygon` (`canvasPoints`) or a solid \
                 `dot` (`canvasX`, `canvasY`, `diameter`). It is an ARROW object with a closed path — \
                 list_arrows shows it (`closed: true`), restyle_arrows, reshape_arrow, \
@@ -2241,7 +2242,7 @@ public actor MCPAdapter {
                                       "description": "What to place. Each shape takes its own geometry arguments and refuses the others by name."]),
                     "canvasRect": .object(["type": "array", "items": .object(["type": "number"]), "minItems": 4, "maxItems": 4,
                                            "description": "rectangle / ellipse: [x, y, width, height] of the line's center, in canvas points; width and height above 0. An ellipse is the one inscribed in it."]),
-                    "cornerRadius": .object(["type": "number", "description": "rectangle: round each corner by this radius, in canvas points, at most half the shorter side (more is clamped); 0 or omitted, sharp corners. The shape is then a closed path of points — the radius is not kept as a setting of its own."]),
+                    "cornerRadius": .object(["type": "number", "description": "rectangle: round each corner by this radius, in canvas points (a radius past half the shorter side draws as that); 0 or omitted, sharp corners. Stored on the shape: its four points stay the corners, the user can change the radius in Properties, and list_arrows reports it."]),
                     "canvasX": .object(["type": "number", "description": "circle / dot: the center's x, in canvas points."]),
                     "canvasY": .object(["type": "number", "description": "circle / dot: the center's y, in canvas points."]),
                     "radius": .object(["type": "number", "description": "circle: the radius of the line's center, in canvas points, above 0. The ink reaches half a drawnWidth past it."]),
@@ -2310,6 +2311,7 @@ public actor MCPAdapter {
                     "nodes": MCPAdapter.arrowNodesProperty,
                     "startInset": MCPAdapter.arrowInsetProperty(end: "start"),
                     "endInset": MCPAdapter.arrowInsetProperty(end: "end"),
+                    "cornerRadius": MCPAdapter.arrowCornerRadiusProperty,
                     "closed": closedPathProperty,
                     "filled": filledPathProperty,
                 ]),
@@ -6009,6 +6011,11 @@ public actor MCPAdapter {
         }
     }
 
+    /// `cornerRadius` on add_arrow and reshape_arrow (S15).
+    static var arrowCornerRadiusProperty: Value {
+        .object(["type": "number", "description": "Draw every corner point between two straight pieces rounded with this radius, in canvas points (0 = sharp, the default). The points stay the sharp corners; the fillets are quarter circles, smaller where a piece is too short. Stored on the arrow (list_arrows' `cornerRadius`); reshape_arrow takes it alone too."])
+    }
+
     /// `startInset` / `endInset` on add_arrow and reshape_arrow (S20).
     static func arrowInsetProperty(end: String) -> Value {
         .object(["type": "number", "description": "Pull the \(end) back along the line by this many canvas points (0–10000): the \(end) point moves to the point of the drawn line that far from it, so a line drawn between two centres stops short of a dot or a cross there. It must stay inside the \(end)'s own piece of the line. Not for a closed path."])
@@ -6080,7 +6087,7 @@ public actor MCPAdapter {
                 return Self.errorResult("unknownDoc")
             }
             var envelope: [String: Value] = ["op": .string(op)]
-            let keys = op == "reshapeArrow" ? ["arrowId", "canvasPoints", "nodes", "closed", "filled", "startInset", "endInset"]
+            let keys = op == "reshapeArrow" ? ["arrowId", "canvasPoints", "nodes", "closed", "filled", "startInset", "endInset", "cornerRadius"]
                 : op == "addShape"
                 ? ["shape", "canvasRect", "cornerRadius", "canvasX", "canvasY", "radius", "diameter", "canvasPoints", "filled",
                    "drawnWidth", "dashPattern", "color", "colorAppearance", "layer", "preset", "keepsWidth", "opacity",
@@ -6091,7 +6098,7 @@ public actor MCPAdapter {
                    "headLength", "headAngle", "endHeadLength", "endHeadAngle", "headsLinked",
                    "dashPattern", "color", "colorAppearance", "layer", "preset", "keepsWidth", "opacity",
                    "dashAlignment", "dashCorners", "dashAnchor", "dashEndsOn", "dashOffset", "cornerJoin", "cornerMiterLimit", "tags",
-                   "styleBase", "closed", "filled", "fillColor", "fillOpacity", "startInset", "endInset"]
+                   "styleBase", "closed", "filled", "fillColor", "fillOpacity", "startInset", "endInset", "cornerRadius"]
                 : ["ids", "startHead", "endHead", "startAnchor", "endAnchor", "drawnWidth",
                    "headLength", "headAngle", "endHeadLength", "endHeadAngle", "headsLinked",
                    "dashPattern", "color", "colorAppearance", "opacity", "preset", "keepsWidth",
