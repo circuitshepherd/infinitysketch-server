@@ -1242,6 +1242,33 @@ actor FakeStrokeOpDevice {
         await server.stop()
     }
 
+    /// A `scale` that is one number is refused by the server, by name, before anything is asked
+    /// of a device (it used to come back as the device's `invalidSpec`).
+    @Test func aScaleThatIsOneNumberIsRefusedByNameBeforeAnyDeviceIsAsked() async throws {
+        let (server, port, task) = try await startServer()  // seeds doc "d"
+        defer { task.cancel() }
+        let client = try await connectedClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let device = try await FakeStrokeOpDevice(
+            port: port, autoReply: .bytes(Fixtures.docBytes),
+            capabilities: ["authorStrokes", "transformElements", "copyElements"])
+        defer { Task { await device.close() } }
+
+        let calls: [(String, [String: Value])] = [
+            ("transform_elements", ["docId": "d", "strokeIds": ["a-1"], "scale": 2]),
+            ("copy_elements", ["source": "d", "target": "d", "strokeIds": ["a-1"], "scale": 2]),
+            ("transform_strokes", ["docId": "d", "ids": ["a-1"], "scale": 2]),
+        ]
+        for (name, arguments) in calls {
+            let (content, isError) = try await client.callTool(name: name, arguments: arguments)
+            #expect(isError == true, "\(name)")
+            #expect(toolResultText(content) == "invalidArgument: scale — [sx, sy], two numbers (a uniform scale of 2 is [2, 2])", "\(name): \(toolResultText(content))")
+        }
+        #expect(await device.receivedRequests.isEmpty, "nothing was relayed")
+
+        await server.stop()
+    }
+
     /// `inlineMath` is a key the server writes itself: it does not force a device, so it works on
     /// a document nobody has open, with no device connected at all.
     @Test func addTextWithInlineMathStaysServerSide() async throws {

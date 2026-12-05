@@ -66,6 +66,26 @@ import MCP
         #expect(MCPAdapter.addTextStyleBaseRefusal(["styleBase": .int(1)])?.hasPrefix("invalidArgument: styleBase") == true)
     }
 
+    // MARK: a pair that is not a pair
+
+    /// `scale: 2` was relayed and came back as the device's bare `invalidSpec`; every other wrong
+    /// argument is named by the server (the drawing agents' check of round 6).
+    @Test func aPairArgumentThatIsNotAPairIsRefusedByName() {
+        #expect(MCPAdapter.pairArgumentRefusal(["scale": .int(2)])
+                == "invalidArgument: scale — [sx, sy], two numbers (a uniform scale of 2 is [2, 2])")
+        #expect(MCPAdapter.pairArgumentRefusal(["scale": .double(0.5)])
+                == "invalidArgument: scale — [sx, sy], two numbers (a uniform scale of 0.5 is [0.5, 0.5])")
+        #expect(MCPAdapter.pairArgumentRefusal(["scale": .array([.int(2)])]) == "invalidArgument: scale — [sx, sy], two numbers")
+        #expect(MCPAdapter.pairArgumentRefusal(["scale": .array([.int(2), .string("x")])]) == "invalidArgument: scale — [sx, sy], two numbers")
+        #expect(MCPAdapter.pairArgumentRefusal(["canvasTranslate": .double(5)]) == "invalidArgument: canvasTranslate — [dx, dy], two numbers")
+        #expect(MCPAdapter.pairArgumentRefusal(["canvasAnchor": .string("center")]) == "invalidArgument: canvasAnchor — [x, y], two numbers")
+        #expect(MCPAdapter.pairArgumentRefusal(["scale": .array([.int(2), .double(0.5)]),
+                                               "canvasTranslate": .array([.int(1), .int(2)])]) == nil)
+        #expect(MCPAdapter.pairArgumentRefusal(["scale": .null]) == nil)
+        #expect(MCPAdapter.pairArgumentRefusal(["rotate": .int(90)]) == nil)
+        #expect(MCPAdapter.pairArgumentRefusal(nil) == nil)
+    }
+
     // MARK: what the descriptions say
 
     private func description(_ name: String) throws -> String {
@@ -87,6 +107,9 @@ import MCP
             let d = try propertyDescription(tool, "inlineMath")
             #expect(d.contains("x-height"), "\(tool).inlineMath: \(d)")
             #expect(d.contains("span"), "\(tool).inlineMath says what a span's fontSize does")
+            // Inter's x-height follows its optical size: 1.27 times up to 14 pt, 1.2 from 32 pt
+            // (measured with Core Text; the first text said "about 1.27" for every size).
+            #expect(d.contains("1.27") && d.contains("1.2 ") && d.contains("32 pt"), "\(tool).inlineMath: \(d)")
         }
         #expect(AgentGuide.markdown.contains("x-height"))
     }
@@ -99,6 +122,7 @@ import MCP
         let arrows = try description("list_arrows")
         #expect(arrows.lowercased().contains("center line") && arrows.contains("add_shape"), "which box list_arrows gives")
         #expect(arrows.contains("32.005"), "the default head angle as listed")
+        #expect(try description("add_arrow").contains("canvasBounds"), "add_arrow's reply names the ink's box")
         #expect(try propertyDescription("list_fonts", "docId").contains("any document"))
         #expect(try propertyDescription("add_text", "styleBase").contains("factory"))
     }

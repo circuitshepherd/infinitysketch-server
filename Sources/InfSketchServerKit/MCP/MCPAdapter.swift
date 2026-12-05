@@ -544,10 +544,12 @@ public actor MCPAdapter {
     private static let inlineMathProperty: Value = .object(["type": "boolean", "description": """
         true: every $…$ in this text is shown as a typeset formula ($$…$$ for the large form, \\$ for \
         a dollar sign); false: $ is a normal character. SIZE: a formula is set so that its letters \
-        have the x-height of the text font around it — in Inter about 1.27 times the font size \
-        (never under the font size, at most 1.5 times) — so give a formula NO size of its own to \
-        match its line. A span's `fontSize` on a `$…$` part is the size of the WORDS it is matched \
-        to: a 24 pt span is as large as a formula in 24 pt words, about 30 pt of mathematics. A \
+        have the x-height of the text font around it — in Inter 1.27 times the font size up to \
+        14 pt, falling to 1.2 times from 32 pt (1.25 at 17 pt, 1.23 at 24 pt: Inter's x-height \
+        follows its size; never under the font size, at most 1.5 times) — so give a formula NO \
+        size of its own to match its line. A span's `fontSize` on a `$…$` part is the size of the \
+        WORDS it is matched to: a 24 pt span is as large as a formula in 24 pt words, about 29.5 pt \
+        of mathematics. A \
         text made by an app before 2.6 keeps its formulas at the font size. A `,` `.` `;` `:` `!` \
         or `?` right after a formula that ends in a script is set a little off it (0.16 of the \
         font size after a subscript, 0.08 after a superscript).
@@ -581,6 +583,31 @@ public actor MCPAdapter {
             the `styleBase` capability.
             """,
     ])
+
+    /// Why a transform tool refuses an argument that is a PAIR of numbers and was given as
+    /// something else, or nil. Relayed as it was, `scale: 2` came back as the device's bare
+    /// `invalidSpec`; every other wrong argument is named by the server. Only the SHAPE is
+    /// checked here — a zero scale or a value that is not finite stays the device's to refuse.
+    static func pairArgumentRefusal(_ arguments: [String: Value]?) -> String? {
+        func number(_ value: Value) -> Double? {
+            switch value {
+            case .int(let i): return Double(i)
+            case .double(let d): return d
+            default: return nil
+            }
+        }
+        for (key, form) in [("scale", "[sx, sy]"), ("canvasTranslate", "[dx, dy]"), ("canvasAnchor", "[x, y]")] {
+            guard let value = arguments?[key], !value.isNull else { continue }
+            if case .array(let items) = value, items.count == 2, items.allSatisfy({ number($0) != nil }) { continue }
+            var reason = "invalidArgument: \(key) — \(form), two numbers"
+            if key == "scale", let n = number(value) {
+                let shown = n == n.rounded() && abs(n) < 1e15 ? String(Int(n)) : String(n)
+                reason += " (a uniform scale of \(shown) is [\(shown), \(shown)])"
+            }
+            return reason
+        }
+        return nil
+    }
 
     /// `styleBase` on `add_text`: accepted so that a script can hand ONE set of arguments to
     /// add_formula, add_arrow and add_text. A text's defaults are fixed — never the user's style —
@@ -2175,8 +2202,9 @@ public actor MCPAdapter {
                 outline with no seam and no heads — and `filled: true` beside it paints the inside \
                 in the line's color: a face that stacks with the other objects, which a fill_region \
                 (strokes, always below every object) cannot. For a rectangle, an ellipse, a circle \
-                or a dot use add_shape. REPLY: the seq and \
-                `arrowId`. \(writeToolCaveats)
+                or a dot use add_shape. REPLY: the seq, `arrowId` and `canvasBounds: [left, top, \
+                width, height]` — the INK's box, with the line's width and the heads (absent from \
+                an app before 2.6). \(writeToolCaveats)
                 """,
             inputSchema: .object([
                 "type": "object",
@@ -7795,6 +7823,7 @@ public actor MCPAdapter {
     }
 
     private func callTransformStrokes(_ arguments: [String: Value]?) async -> CallTool.Result {
+        if let refusal = Self.pairArgumentRefusal(arguments) { return Self.errorResult(refusal) }
         do {
             let docId = try Self.nonEmptyStringArg(arguments, "docId")
             let ids = try Self.nonEmptyStringArrayArg(arguments, "ids")
@@ -8840,6 +8869,7 @@ public actor MCPAdapter {
     static let copyPlacementKeys = ["scale", "rotate", "canvasAnchor", "canvasTranslate", "scaleWidths", "tags"]
 
     private func callCopyElements(_ arguments: [String: Value]?) async -> CallTool.Result {
+        if let refusal = Self.pairArgumentRefusal(arguments) { return Self.errorResult(refusal) }
         do {
             let source = try Self.nonEmptyStringArg(arguments, "source")
             let target = try Self.nonEmptyStringArg(arguments, "target")
@@ -9226,6 +9256,7 @@ public actor MCPAdapter {
     /// (2026-07-28 usage-session finding 6). Relays the whole argument set verbatim; the device
     /// validates, exactly as `draw_strokes` does with its stroke specs.
     private func callTransformElements(_ arguments: [String: Value]?) async -> CallTool.Result {
+        if let refusal = Self.pairArgumentRefusal(arguments) { return Self.errorResult(refusal) }
         do {
             let docId = try Self.nonEmptyStringArg(arguments, "docId")
             guard let bytes = await documentBytes(docId: docId) else {
