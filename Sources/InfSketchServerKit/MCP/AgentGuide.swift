@@ -216,13 +216,17 @@ enum AgentGuide {
     a labeled quantity beside a diagram — is a formula object: `add_formula` with ONE LaTeX \
     formula WITHOUT `$` markers (`E = mc^2`, `\\frac{a}{b}`), at `canvasX`/`canvasY` = the LEFT END \
     OF ITS BASELINE, typeset at `fontSize` points. Mathematics INSIDE A SENTENCE is a text \
-    with `inlineMath: true` (`add_text`), each formula between `$` signs. **A source that does \
+    with `inlineMath: true` (`add_text`), each formula between `$` signs — set so that its \
+    letters have the x-height of the words around it (in Inter about 1.27 times the font size), \
+    so a formula in a line needs NO size of its own; a span's `fontSize` on a `$…$` part is the \
+    size of the words it is matched to, not of the mathematics. **A source that does \
     not typeset is stored, not refused**: `typeset: false` and the parser's `message` come back, \
     the app shows the source as plain text, and you correct it with `edit_formula` — which keeps \
     the formula's anchor in place, so a changed source never jumps. The anchor is the baseline's \
     left end unless `anchor` picks another point of the box (`{row: "baseline", column: \
     "center"}` keeps a centered formula centered). `list_formulas` reports \
-    each one's `canvasBounds` and `canvasBaseline` as measured by the device; `remove_formula` works on a closed \
+    each one's `canvasBounds`, `canvasBaseline` and `canvasAxis` (the left end of the math axis, where a \
+    fraction's bar lies: set a bar or a second formula beside it there) as measured by the device; `remove_formula` works on a closed \
     document. Move, copy, reorder and select formulas with the element and selection tools' \
     `formulaIds`, and their ids work in `set_layer`, `set_pinned` and `tag_elements`. The color \
     is light-canonical, as everywhere. These need a device with the `formulas` capability — an \
