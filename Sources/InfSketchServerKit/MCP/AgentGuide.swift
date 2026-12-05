@@ -217,8 +217,8 @@ enum AgentGuide {
     formula WITHOUT `$` markers (`E = mc^2`, `\\frac{a}{b}`), at `canvasX`/`canvasY` = the LEFT END \
     OF ITS BASELINE, typeset at `fontSize` points. Mathematics INSIDE A SENTENCE is a text \
     with `inlineMath: true` (`add_text`), each formula between `$` signs — set so that its \
-    letters have the x-height of the words around it (in Inter 1.27 times the font size up to \
-    14 pt, 1.2 times from 32 pt), \
+    letters have the x-height of the words around it (in Inter 1.235 times the font size up to \
+    14 pt, 1.167 times from 32 pt), \
     so a formula in a line needs NO size of its own; a span's `fontSize` on a `$…$` part is the \
     size of the words it is matched to, not of the mathematics. **A source that does \
     not typeset is stored, not refused**: `typeset: false` and the parser's `message` come back, \

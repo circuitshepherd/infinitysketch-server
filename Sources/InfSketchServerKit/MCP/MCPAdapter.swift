@@ -544,11 +544,11 @@ public actor MCPAdapter {
     private static let inlineMathProperty: Value = .object(["type": "boolean", "description": """
         true: every $…$ in this text is shown as a typeset formula ($$…$$ for the large form, \\$ for \
         a dollar sign); false: $ is a normal character. SIZE: a formula is set so that its letters \
-        have the x-height of the text font around it — in Inter 1.27 times the font size up to \
-        14 pt, falling to 1.2 times from 32 pt (1.25 at 17 pt, 1.23 at 24 pt: Inter's x-height \
+        have the x-height of the text font around it — in Inter 1.235 times the font size up to \
+        14 pt, falling to 1.167 times from 32 pt (1.22 at 17 pt, 1.20 at 24 pt: Inter's x-height \
         follows its size; never under the font size, at most 1.5 times) — so give a formula NO \
         size of its own to match its line. A span's `fontSize` on a `$…$` part is the size of the \
-        WORDS it is matched to: a 24 pt span is as large as a formula in 24 pt words, about 29.5 pt \
+        WORDS it is matched to: a 24 pt span is as large as a formula in 24 pt words, about 28.7 pt \
         of mathematics. A \
         text made by an app before 2.6 keeps its formulas at the font size. A `,` `.` `;` `:` `!` \
         or `?` right after a formula that ends in a script is set a little off it (0.16 of the \

@@ -107,9 +107,12 @@ import MCP
             let d = try propertyDescription(tool, "inlineMath")
             #expect(d.contains("x-height"), "\(tool).inlineMath: \(d)")
             #expect(d.contains("span"), "\(tool).inlineMath says what a span's fontSize does")
-            // Inter's x-height follows its optical size: 1.27 times up to 14 pt, 1.2 from 32 pt
-            // (measured with Core Text; the first text said "about 1.27" for every size).
-            #expect(d.contains("1.27") && d.contains("1.2 ") && d.contains("32 pt"), "\(tool).inlineMath: \(d)")
+            // Inter's x-height follows its optical size: 1.235 times up to 14 pt, 1.167 from
+            // 32 pt. The app pins the numbers (`MathXHeightMarkerTests`); the text said 1.27 and
+            // 1.2, worked out from the math font's x-height entry (0.431) where the app matches
+            // the top of its x's ink (0.442) — the drawing agents measured the difference.
+            #expect(d.contains("1.235") && d.contains("1.167") && d.contains("32 pt"), "\(tool).inlineMath: \(d)")
+            #expect(!d.contains("1.27"), "\(tool).inlineMath: \(d)")
         }
         #expect(AgentGuide.markdown.contains("x-height"))
     }
