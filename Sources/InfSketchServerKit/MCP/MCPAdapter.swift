@@ -543,7 +543,16 @@ public actor MCPAdapter {
     /// op spec, never in `hasStyleArgs`, so it does not force a device (design decision B2).
     private static let inlineMathProperty: Value = .object(["type": "boolean", "description": """
         true: every $…$ in this text is shown as a typeset formula ($$…$$ for the large form, \\$ for \
-        a dollar sign); false: $ is a normal character.
+        a dollar sign); false: $ is a normal character. SIZE: a formula is set so that its letters \
+        have the x-height of the text font around it — in Inter 1.235 times the font size up to \
+        14 pt, falling to 1.167 times from 32 pt (1.22 at 17 pt, 1.20 at 24 pt: Inter's x-height \
+        follows its size; never under the font size, at most 1.5 times) — so give a formula NO \
+        size of its own to match its line. A span's `fontSize` on a `$…$` part is the size of the \
+        WORDS it is matched to: a 24 pt span is as large as a formula in 24 pt words, about 28.7 pt \
+        of mathematics. A \
+        text made by an app before 2.6 keeps its formulas at the font size. A `,` `.` `;` `:` `!` \
+        or `?` right after a formula that ends in a script is set a little off it (0.16 of the \
+        font size after a subscript, 0.08 after a superscript).
         """])
 
     /// Word wrap, the Text Format panel's Word Wrap card as arguments. Device-relayed under
@@ -574,6 +583,51 @@ public actor MCPAdapter {
             the `styleBase` capability.
             """,
     ])
+
+    /// Why a transform tool refuses an argument that is a PAIR of numbers and was given as
+    /// something else, or nil. Relayed as it was, `scale: 2` came back as the device's bare
+    /// `invalidSpec`; every other wrong argument is named by the server. Only the SHAPE is
+    /// checked here — a zero scale or a value that is not finite stays the device's to refuse.
+    static func pairArgumentRefusal(_ arguments: [String: Value]?) -> String? {
+        func number(_ value: Value) -> Double? {
+            switch value {
+            case .int(let i): return Double(i)
+            case .double(let d): return d
+            default: return nil
+            }
+        }
+        for (key, form) in [("scale", "[sx, sy]"), ("canvasTranslate", "[dx, dy]"), ("canvasAnchor", "[x, y]")] {
+            guard let value = arguments?[key], !value.isNull else { continue }
+            if case .array(let items) = value, items.count == 2, items.allSatisfy({ number($0) != nil }) { continue }
+            var reason = "invalidArgument: \(key) — \(form), two numbers"
+            if key == "scale", let n = number(value) {
+                let shown = n == n.rounded() && abs(n) < 1e15 ? String(Int(n)) : String(n)
+                reason += " (a uniform scale of \(shown) is [\(shown), \(shown)])"
+            }
+            return reason
+        }
+        return nil
+    }
+
+    /// `styleBase` on `add_text`: accepted so that a script can hand ONE set of arguments to
+    /// add_formula, add_arrow and add_text. A text's defaults are fixed — never the user's style —
+    /// so `factory` is what add_text always does; it is read by the server alone, never relayed,
+    /// and does not send the call to a device.
+    private static let textStyleBaseProperty: Value = .object([
+        "type": "string", "enum": .array(["factory"].map(Value.string)),
+        "description": """
+            Only `factory`, and it changes nothing: a text's defaults are fixed (Inter, 17 pt, the \
+            automatic color), never the user's current text style. Accepted so one set of \
+            arguments serves add_formula, add_arrow and add_text.
+            """,
+    ])
+
+    /// Why `add_text` refuses its `styleBase`, or nil: only `factory` is true of a text.
+    static func addTextStyleBaseRefusal(_ arguments: [String: Value]?) -> String? {
+        guard let value = arguments?["styleBase"], !value.isNull else { return nil }
+        if value == .string("factory") { return nil }
+        return "invalidArgument: styleBase — add_text takes only \"factory\": a text's defaults are fixed (Inter, 17 pt, the automatic color) and never the user's style"
+    }
 
     /// A formula's `anchor` — the point of its box that stays put when its source or size changes
     /// later. Relayed under `…+formulaAnchor`: an app without it would ignore the key and answer
@@ -897,7 +951,9 @@ public actor MCPAdapter {
                                 Style parts of the text independently instead of a single \
                                 `text` string. Each span is {text, color?, fontSize?, bold?, \
                                 italic?, family?}; any whole-field color/fontSize/bold/italic/ \
-                                family above is the base a span's own value overrides. Supply \
+                                family above is the base a span's own value overrides. A `$…$` \
+                                formula in a span is matched to the x-height of words of that \
+                                span's size (see `inlineMath`). Supply \
                                 `text` OR `spans`, not both. Requires a connected device.
                                 """,
                             "items": textSpanItemSchema,
@@ -905,6 +961,7 @@ public actor MCPAdapter {
                         "layer": .object(["type": "string", "enum": .array(["front", "back"].map(Value.string)),
                                           "description": "front (above the strokes; the default) or back (behind strokes and grids). Needs a connected device."]),
                         "inlineMath": inlineMathProperty,
+                        "styleBase": textStyleBaseProperty,
                         "dryRun": MCPAdapter.dryRunProperty(of: "text"),
                         "placeBy": placeByProperty(default: "the top-left corner"),
                     ].merging(textStyleProperties) { current, _ in current }
@@ -1489,7 +1546,8 @@ public actor MCPAdapter {
             description: """
                 The font families installed on the connected device, sorted. Call this before \
                 setting a `family` on add_text/edit_text — an unknown family is rejected with \
-                unknownFont. `Inter Variable` is the font the app bundles and the default of a \
+                unknownFont, which names the nearest family the device has (`Inter` is refused with \
+                `Inter Variable`). `Inter Variable` is the font the app bundles and the default of a \
                 new text. A named family is laid out the same on a Mac, an iPad and an \
                 iPhone; the device's own system font (`family: "System"`, not in this list) is \
                 not. REQUIRES a connected device — fails with noDeviceAvailable if none \
@@ -1498,7 +1556,7 @@ public actor MCPAdapter {
                 """,
             inputSchema: .object([
                 "type": "object",
-                "properties": .object(["docId": .object(["type": "string", "description": "The document (its id, or its name when no other document has that name) to query."])]),
+                "properties": .object(["docId": .object(["type": "string", "description": "Any document (its id, or its name when no other document has that name): every request to a device is addressed through one. The answer is the device's and the same for any document."])]),
                 "required": .array(["docId"].map(Value.string)),
             ])
         ),
@@ -1934,7 +1992,10 @@ public actor MCPAdapter {
                 space, start first (an arrow has no transform: moving one rewrites its nodes). `nodes` \
                 gives each node as `{canvasX, canvasY, type, join?, miterLimit?, roundness?}`: type `corner` (a \
                 sharp point), `smooth` (the curve passes through it smoothly, its tangent computed from \
-                its neighbours; `roundness` scales that tangent, 0–2, reported only when not 1; an Edit arc writes these). `canvasBounds` covers the curve as drawn. \
+                its neighbours; `roundness` scales that tangent, 0–2, reported only when not 1; an Edit arc writes these). `canvasBounds` is the box of the \
+                CENTER LINE (the curve through the nodes, without the line's width and the heads); the replies of add_arrow and add_shape and \
+                render_sketch's metadata give the box of the INK, which is wider by the width and the heads — a read-back check compares like with like. \
+                Head angles are listed with three decimals (the default head is 32.005). \
                 `drawnWidth` is the line's width in canvas points — what it draws. `color` is \
                 light-canonical `#RRGGBBAA` (its alpha is `opacity`). `layer` is `front` or `back`.
                 """,
@@ -2141,8 +2202,9 @@ public actor MCPAdapter {
                 outline with no seam and no heads — and `filled: true` beside it paints the inside \
                 in the line's color: a face that stacks with the other objects, which a fill_region \
                 (strokes, always below every object) cannot. For a rectangle, an ellipse, a circle \
-                or a dot use add_shape. REPLY: the seq and \
-                `arrowId`. \(writeToolCaveats)
+                or a dot use add_shape. REPLY: the seq, `arrowId` and `canvasBounds: [left, top, \
+                width, height]` — the INK's box, with the line's width and the heads (absent from \
+                an app before 2.6). \(writeToolCaveats)
                 """,
             inputSchema: .object([
                 "type": "object",
@@ -2404,13 +2466,15 @@ public actor MCPAdapter {
                 (noDeviceAvailable if none). Never writes. A `$…$` formula inside a text is part \
                 of that text (list_texts' `inlineMath`), not listed here.
 
-                REPLY: an ARRAY of `{id, latex, typeset, message?, canvasBounds, canvasBaseline, \
+                REPLY: an ARRAY of `{id, latex, typeset, message?, canvasBounds, canvasBaseline, canvasAxis?, \
                 fontSize, color?, opacity, pinned, layer, tags, anchor?}`. `latex` is the source as stored. \
                 `typeset` false means the engine cannot set it: the app shows the source as plain \
                 text and `message` is the parser's reason — fix it with edit_formula. \
                 `canvasBounds` is [left, top, width, height], the canvas-space bounding box of the \
                 typeset box as drawn (rotation and scale included), and `canvasBaseline` the \
-                canvas point at the left end of its baseline. `fontSize` is in points. `color` is light-canonical `#RRGGBBAA`, absent for Automatic (the \
+                canvas point at the left end of its baseline. `canvasAxis` is the canvas point at the left end of its MATH AXIS — the height a \
+                fraction's bar and the middle of `=` lie at, a quarter of the font size above the baseline — for a bar or a second formula set \
+                beside it; absent when `typeset` is false and from an app before 2.6. `fontSize` is in points. `color` is light-canonical `#RRGGBBAA`, absent for Automatic (the \
                 paper's label color). `layer` is `front` or `back`. `anchor` is the picked \
                 `{row, column}` — the point of the box that stays put when the source or size \
                 changes — absent for automatic (the left end of the baseline).
@@ -2449,11 +2513,12 @@ public actor MCPAdapter {
                 1–2000 with invalidFontSize. Goes on top of Front \
                 objects (or `layer: "back"`). REQUIRES a device with the `formulas` capability.
 
-                REPLY: one JSON object `{id, typeset, message?, canvasBounds, canvasBaseline, seq}` \
-                — `canvasBounds` is [left, top, width, height] of the typeset box as drawn and \
-                `canvasBaseline` the point at the left end of its baseline, in canvas space. \
+                REPLY: one JSON object `{id, typeset, message?, canvasBounds, canvasBaseline, canvasAxis?, seq}` \
+                — `canvasBounds` is [left, top, width, height] of the typeset box as drawn, \
+                `canvasBaseline` the point at the left end of its baseline and `canvasAxis` the point at the \
+                left end of its math axis (where a fraction's bar lies; absent when it does not typeset), in canvas space. \
                 `dryRun: true` MEASURES without adding: `{typeset, message?, canvasBounds, \
-                canvasBaseline, dryRun: true}`, nothing written, no undo step. \
+                canvasBaseline, canvasAxis?, dryRun: true}`, nothing written, no undo step. \
                 \(writeToolCaveats)
                 """,
             inputSchema: .object([
@@ -2497,7 +2562,7 @@ public actor MCPAdapter {
                 edit that changes nothing writes nothing. REQUIRES a device with the `formulas` \
                 capability.
 
-                REPLY: `{id, typeset, message?, canvasBounds, canvasBaseline, seq}` as add_formula's; an edit \
+                REPLY: `{id, typeset, message?, canvasBounds, canvasBaseline, canvasAxis?, seq}` as add_formula's; an edit \
                 that changed nothing has `unchanged: true` and no `seq`. \(writeToolCaveats)
                 """,
             inputSchema: .object([
@@ -2840,9 +2905,19 @@ public actor MCPAdapter {
                             add_arrow would place; omitted fields take the user's new-arrow style. \
                             Iterate: render → adjust → render → add_arrow. The reply's metadata \
                             `arrows` reports each one's `canvasBounds` and the `style` it resolved to \
-                            (preset + overrides, clamps included).
+                            (preset + overrides, clamps included) — `arrowFields` leaves the style out.
                             """,
                         "items": .object(["type": "object"]),
+                    ]),
+                    "arrowFields": .object([
+                        "type": "array", "items": .object(["type": "string"]),
+                        "description": """
+                            Narrows each entry of the metadata's `arrows` and `restyledArrows`, as \
+                            `fields` narrows a listing: `index` / `id` and `canvasBounds` always \
+                            stay, and of the `style` only the fields named here (`"style"` keeps \
+                            all of it). `[]` gives the boxes alone — a dozen candidates cost 12 kB \
+                            with their styles. Omitted: everything.
+                            """,
                     ]),
                     "restyle": .object([
                         "type": "object",
@@ -4669,6 +4744,7 @@ public actor MCPAdapter {
     /// Any of color/fontSize/bold/italic/family/spans → relay an `addText`
     /// device op instead (`callAddTextStyled`).
     private func callAddText(_ arguments: [String: Value]?) async -> CallTool.Result {
+        if let refusal = Self.addTextStyleBaseRefusal(arguments) { return Self.errorResult(refusal) }
         // A dry run is a measurement, and only a device can measure text (S16).
         if Self.hasStyleArgs(arguments) || arguments?["dryRun"]?.boolValue == true {
             return await callAddTextStyled(arguments)
@@ -7460,7 +7536,10 @@ public actor MCPAdapter {
             // every genuine render reply. A missing/undecodable one degrades
             // to an empty text block rather than throwing, so a malformed
             // device reply still surfaces the image content.
-            let metadataText = out.meta.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            // `arrowFields` is read here and nowhere else, like `writeToFile`: the server narrows
+            // the device's answer, so every app that renders answers it (S23).
+            let metadataText = Self.renderMetadata(out.meta.flatMap { String(data: $0, encoding: .utf8) } ?? "",
+                                                   arrowFields: arguments?["arrowFields"]?.arrayValue?.compactMap(\.stringValue))
 
             // `writeToFile` is read HERE and nowhere else — it is a server-side instruction about
             // where the bytes go, not a render parameter, so it is deliberately absent from
@@ -7497,6 +7576,35 @@ public actor MCPAdapter {
         } catch {
             return Self.errorResult("invalidArguments")
         }
+    }
+
+    /// A render's metadata with each entry of `arrows` and `restyledArrows` narrowed to what
+    /// names it (`index` / `id`), its `canvasBounds`, and of its `style` the fields `arrowFields`
+    /// names — `"style"` keeps the whole style, a style left with nothing is left out (S23: a
+    /// dozen candidate arrows came back as 12 kB, the box being all a script reads). nil, a
+    /// metadata that is not a JSON object, and one without arrows are returned as they are.
+    static func renderMetadata(_ metadataText: String, arrowFields: [String]?) -> String {
+        guard let arrowFields, let data = metadataText.data(using: .utf8),
+              case .object(var object)? = try? JSONDecoder().decode(Value.self, from: data) else { return metadataText }
+        let keep = Set(arrowFields)
+        var changed = false
+        for key in ["arrows", "restyledArrows"] {
+            guard case .array(let entries)? = object[key] else { continue }
+            changed = true
+            object[key] = .array(entries.map { entry in
+                guard case .object(let fields) = entry else { return entry }
+                var out = fields.filter { ["index", "id", "canvasBounds"].contains($0.key) }
+                if case .object(let style)? = fields["style"] {
+                    let kept = keep.contains("style") ? style : style.filter { keep.contains($0.key) }
+                    if !kept.isEmpty { out["style"] = .object(kept) }
+                }
+                return .object(out)
+            })
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard changed, let out = try? encoder.encode(Value.object(object)) else { return metadataText }
+        return String(decoding: out, as: UTF8.self)
     }
 
     /// The `writeToFile` reply: the device's own RenderMetadata with `filePath` merged in, so the
@@ -7580,7 +7688,7 @@ public actor MCPAdapter {
         return nil
     }
 
-    private static let renderSpecParameterNames = [
+    static let renderSpecParameterNames = [
         "include", "strokeIds", "strokes", "canvasRect", "padding", "background", "axes", "maxPixels",
         "scale", "appearance", "colorAppearance", "arrowIds", "arrows", "restyle", "formulaIds", "fitTags",
     ]
@@ -7715,6 +7823,7 @@ public actor MCPAdapter {
     }
 
     private func callTransformStrokes(_ arguments: [String: Value]?) async -> CallTool.Result {
+        if let refusal = Self.pairArgumentRefusal(arguments) { return Self.errorResult(refusal) }
         do {
             let docId = try Self.nonEmptyStringArg(arguments, "docId")
             let ids = try Self.nonEmptyStringArrayArg(arguments, "ids")
@@ -8760,6 +8869,7 @@ public actor MCPAdapter {
     static let copyPlacementKeys = ["scale", "rotate", "canvasAnchor", "canvasTranslate", "scaleWidths", "tags"]
 
     private func callCopyElements(_ arguments: [String: Value]?) async -> CallTool.Result {
+        if let refusal = Self.pairArgumentRefusal(arguments) { return Self.errorResult(refusal) }
         do {
             let source = try Self.nonEmptyStringArg(arguments, "source")
             let target = try Self.nonEmptyStringArg(arguments, "target")
@@ -9146,6 +9256,7 @@ public actor MCPAdapter {
     /// (2026-07-28 usage-session finding 6). Relays the whole argument set verbatim; the device
     /// validates, exactly as `draw_strokes` does with its stroke specs.
     private func callTransformElements(_ arguments: [String: Value]?) async -> CallTool.Result {
+        if let refusal = Self.pairArgumentRefusal(arguments) { return Self.errorResult(refusal) }
         do {
             let docId = try Self.nonEmptyStringArg(arguments, "docId")
             guard let bytes = await documentBytes(docId: docId) else {

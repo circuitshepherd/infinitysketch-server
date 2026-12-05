@@ -1206,6 +1206,69 @@ actor FakeStrokeOpDevice {
         await server.stop()
     }
 
+    /// `styleBase: "factory"` is what add_text always does (a text's defaults are fixed): it is
+    /// accepted, never relayed and does not send a plain text to a device; any other value is
+    /// refused by name (the drawing agents' note, 2026-12-04).
+    @Test func addTextAcceptsTheFactoryStyleBaseServerSide() async throws {
+        let (server, port, task) = try await startServer()  // seeds doc "d"
+        defer { task.cancel() }
+        let client = try await connectedClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let device = try await FakeStrokeOpDevice(
+            port: port, autoReply: .bytes(Fixtures.docBytes), capabilities: ["authorText"])
+        defer { Task { await device.close() } }
+
+        let (content, isError) = try await client.callTool(
+            name: "add_text",
+            arguments: ["docId": "d", "text": "plain", "canvasX": 0, "canvasY": 0, "styleBase": "factory"])
+        #expect(isError != true, "\(toolResultText(content))")
+        #expect(toolResultText(content).hasPrefix("added "))
+        #expect(await device.receivedRequests.isEmpty, "styleBase does not send a plain text to a device")
+
+        let (styled, styledError) = try await client.callTool(
+            name: "add_text",
+            arguments: ["docId": "d", "text": "red", "canvasX": 0, "canvasY": 0, "color": "#FF0000", "styleBase": "factory"])
+        #expect(styledError != true, "\(toolResultText(styled))")
+        let request = try #require(await device.receivedRequests.last)
+        let spec = try #require(try JSONSerialization.jsonObject(with: request.spec) as? [String: Any])
+        #expect(spec["styleBase"] == nil, "the device is not handed a key it does not read")
+
+        let (refused, refusedError) = try await client.callTool(
+            name: "add_text",
+            arguments: ["docId": "d", "text": "plain", "canvasX": 0, "canvasY": 0, "styleBase": "user"])
+        #expect(refusedError == true)
+        #expect(toolResultText(refused).hasPrefix("invalidArgument: styleBase"))
+
+        await server.stop()
+    }
+
+    /// A `scale` that is one number is refused by the server, by name, before anything is asked
+    /// of a device (it used to come back as the device's `invalidSpec`).
+    @Test func aScaleThatIsOneNumberIsRefusedByNameBeforeAnyDeviceIsAsked() async throws {
+        let (server, port, task) = try await startServer()  // seeds doc "d"
+        defer { task.cancel() }
+        let client = try await connectedClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let device = try await FakeStrokeOpDevice(
+            port: port, autoReply: .bytes(Fixtures.docBytes),
+            capabilities: ["authorStrokes", "transformElements", "copyElements"])
+        defer { Task { await device.close() } }
+
+        let calls: [(String, [String: Value])] = [
+            ("transform_elements", ["docId": "d", "strokeIds": ["a-1"], "scale": 2]),
+            ("copy_elements", ["source": "d", "target": "d", "strokeIds": ["a-1"], "scale": 2]),
+            ("transform_strokes", ["docId": "d", "ids": ["a-1"], "scale": 2]),
+        ]
+        for (name, arguments) in calls {
+            let (content, isError) = try await client.callTool(name: name, arguments: arguments)
+            #expect(isError == true, "\(name)")
+            #expect(toolResultText(content) == "invalidArgument: scale — [sx, sy], two numbers (a uniform scale of 2 is [2, 2])", "\(name): \(toolResultText(content))")
+        }
+        #expect(await device.receivedRequests.isEmpty, "nothing was relayed")
+
+        await server.stop()
+    }
+
     /// `inlineMath` is a key the server writes itself: it does not force a device, so it works on
     /// a document nobody has open, with no device connected at all.
     @Test func addTextWithInlineMathStaysServerSide() async throws {
@@ -7808,10 +7871,10 @@ actor FakeStrokeOpDevice {
             "restyle_strokes": ["storedColor"],
             "fill_region": ["storedColors"],
             "draw_dots": ["storedColors"],
-            "list_formulas": ["latex", "typeset", "message", "canvasBounds", "canvasBaseline", "fontSize",
+            "list_formulas": ["latex", "typeset", "message", "canvasBounds", "canvasBaseline", "canvasAxis", "fontSize",
                               "color", "opacity", "pinned", "layer", "tags"],
-            "add_formula": ["id", "typeset", "message", "canvasBounds", "canvasBaseline", "seq"],
-            "edit_formula": ["typeset", "canvasBounds", "canvasBaseline", "seq", "unchanged"],
+            "add_formula": ["id", "typeset", "message", "canvasBounds", "canvasBaseline", "canvasAxis", "seq"],
+            "edit_formula": ["typeset", "canvasBounds", "canvasBaseline", "canvasAxis", "seq", "unchanged"],
         ]
         let (server, port, task) = try await startServer()
         defer { task.cancel() }
