@@ -118,6 +118,7 @@ mismatched pair refuses cleanly at the handshake instead of failing somewhere su
 
 | InfinitySketch (App Store) | infsketch-server tag | wire protocol |
 |---|---|---|
+| 2.6 (iOS and Mac) | v1.6.0 | 14 |
 | 2.5 (iOS and Mac) | v1.5.0 | 14 |
 | 2.4 (iOS and Mac) | v1.4.0 | 14 |
 | 2.3 (iOS and Mac) | v1.3.0 | 11 |
@@ -127,6 +128,16 @@ mismatched pair refuses cleanly at the handshake instead of failing somewhere su
 | 2.1 | v1.1.0 | 11 |
 | 2.1 | v1.0.1 | 11 |
 | 2.1 | v1.0.0 | 11 |
+
+**v1.6.0 speaks wire 14, as v1.5.0 and v1.4.0 do**, so it connects to InfinitySketch 2.4, 2.5 and
+2.6 — but **pair v1.6.0 with 2.6**: it adds the agent tools for formulas (`add_formula`,
+`edit_formula`, `list_formulas`, `remove_formula`, `inlineMath` on texts), shapes (`add_shape`,
+closed and filled arrows, a fill color of its own, a stored corner radius), `export_sketch` (PNG
+and PDF), `batch`, `diff_docs`, `copy_elements` within a document, dry runs, listing filters and
+structured replies, which need 2.6 (with an older app a tool answers `noDeviceAvailable` naming the
+missing capability), and 2.6 writes file format 8, which v1.5.0's direct edits refuse as newer
+than the format they know. v1.6.0 also announces itself on the local network (macOS), so the app
+finds its server again at a new address, and keeps a Linux host awake while an agent works.
 
 **v1.5.0 speaks wire 14, as v1.4.0 does**, so either connects to InfinitySketch 2.4 and 2.5 — but
 **pair v1.5.0 with 2.5**: it adds the agent tools for arrows (`add_arrow`, `reshape_arrow`,

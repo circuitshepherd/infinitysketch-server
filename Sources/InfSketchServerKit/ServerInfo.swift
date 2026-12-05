@@ -1,3 +1,3 @@
 public enum ServerInfo {
-    public static let version = "1.5.0"
+    public static let version = "1.6.0"
 }
